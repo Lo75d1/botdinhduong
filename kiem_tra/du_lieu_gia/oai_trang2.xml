@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <ListRecords>
+    <record>
+      <header>
+        <identifier>oai:jfns.example:article/706</identifier>
+        <datestamp>2026-12-12</datestamp>
+      </header>
+      <metadata>
+        <oai_dc:dc xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>Danh gia tinh trang dinh duong va thieu vi chat o tre em duoi 5 tuoi</dc:title>
+          <dc:creator>Pham Thi D</dc:creator>
+          <dc:description>Khao sat thieu sat va kem o tre mam non.</dc:description>
+          <dc:date>2026-12-12</dc:date>
+          <dc:identifier>https://jfns.example/index.php/jfns/article/view/706</dc:identifier>
+          <dc:language>vie</dc:language>
+        </oai_dc:dc>
+      </metadata>
+    </record>
+    <record>
+      <header status="deleted">
+        <identifier>oai:jfns.example:article/707</identifier>
+        <datestamp>2026-12-12</datestamp>
+      </header>
+    </record>
+    <resumptionToken/>
+  </ListRecords>
+</OAI-PMH>

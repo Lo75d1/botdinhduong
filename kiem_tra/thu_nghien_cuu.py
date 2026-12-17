@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import pathlib
 import shutil
+import ssl
 import sys
 import tempfile
 import unittest
@@ -35,14 +36,61 @@ class FakeResearchClient(nc.ResearchClient):
         epmc_payload: dict | Exception | None = None,
         oa_payload: dict | Exception | None = None,
         pdf_bytes: dict[str, bytes] | None = None,
+        oai_pages: dict[str, bytes | Exception] | None = None,
+        html_pages: dict[str, str | Exception] | None = None,
+        robots_map: dict[str, str] | None = None,
     ) -> None:
         super().__init__(epmc_delay=0.0, openalex_delay=0.0)
         self.epmc_payload = epmc_payload
         self.oa_payload = oa_payload
         self.pdf_bytes = pdf_bytes or {}
+        self.oai_pages = oai_pages or {}
+        self.html_pages = html_pages or {}
+        self.robots_map = robots_map or {}
         self.epmc_calls = 0
         self.oa_calls = 0
+        self.oai_calls: list[str] = []
         self.pdf_downloads: list[str] = []
+        self.ojs_pdf_downloads: list[str] = []
+        self.recorded_delays: list[tuple[str, float]] = []
+
+    def fetch_robots_txt(self, origin: str) -> str:
+        return self.robots_map.get(origin, "")
+
+    def _wait_domain(self, url: str, min_delay: float = 0.0) -> float:
+        # Không sleep thật trong unit test, nhưng ghi nhận đúng delay đọc từ robots.txt để kiểm chứng
+        delay = max(self.get_domain_delay(url), min_delay)
+        self.recorded_delays.append((url, delay))
+        return delay
+
+    def fetch_oai_xml(self, url: str) -> bytes:
+        self._wait_domain(url, min_delay=2.0)
+        self.oai_calls.append(url)
+        for key, val in self.oai_pages.items():
+            if key in url:
+                if isinstance(val, Exception):
+                    raise val
+                return val
+        raise urllib.error.URLError("No fake OAI page")
+
+    def fetch_html(self, url: str) -> tuple[str, str]:
+        self._wait_domain(url)
+        val = self.html_pages.get(url)
+        if isinstance(val, Exception):
+            raise val
+        if val is None:
+            # Sinh HTML OJS tối giản theo ID nếu bài hàng loạt không khai báo riêng
+            art_id = nc.extract_ojs_article_id(url) or "1"
+            return url, f'<a href="{url}/{art_id}01">PDF</a>'
+        return url, val
+
+    def download_ojs_pdf(self, url: str, dest: pathlib.Path, max_bytes: int) -> int:
+        self._wait_domain(url)
+        self.ojs_pdf_downloads.append(url)
+        data = self.pdf_bytes.get(url, b"%PDF-1.7 fake ojs pdf")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        return len(data)
 
     def search_epmc(self, query: str, tu_ngay: str, den_ngay: str, page_size: int = 25) -> dict:
         self.epmc_calls += 1
@@ -89,7 +137,7 @@ class TestNghienCuu(unittest.TestCase):
         """Lọc trùng DOI/PMID giữa 2 nguồn, chỉ tải PDF đúng giấy phép, thiếu trường không vỡ."""
         goc = self.tmp / "run1"
         client = FakeResearchClient(epmc_payload=self.epmc_fixture, oa_payload=self.oa_fixture)
-        summary = nc.run_research(goc, self.q_path, today="2026-12-17", client=client)
+        summary = nc.run_research(goc, self.q_path, today="2026-12-17", client=client, tap_chi_vn_path=self.tmp / "khong_co.json")
 
         # EPMC có 3 bài hợp lệ (40100001, 40100002, 40100003) + 1 bài rỗng bỏ qua.
         # OpenAlex có 3 bài hợp lệ: W9000001 trùng DOI 10.1000/nutr.2026.001 với EPMC -> gộp;
@@ -115,7 +163,7 @@ class TestNghienCuu(unittest.TestCase):
 
         # Chạy lượt 2 cùng dữ liệu -> mọi bài đã có trong nghien_cuu.jsonl -> 0 bài mới
         client2 = FakeResearchClient(epmc_payload=self.epmc_fixture, oa_payload=self.oa_fixture)
-        summary2 = nc.run_research(goc, self.q_path, today="2026-12-17", client=client2)
+        summary2 = nc.run_research(goc, self.q_path, today="2026-12-17", client=client2, tap_chi_vn_path=self.tmp / "khong_co.json")
         self.assertEqual(summary2["so_bai_moi"], 0)
         self.assertEqual(client2.pdf_downloads, [])
 
@@ -158,7 +206,7 @@ class TestNghienCuu(unittest.TestCase):
         }
         goc = self.tmp / "run_cap50"
         client = FakeResearchClient(epmc_payload=epmc_35, oa_payload=oa_30)
-        summary = nc.run_research(goc, self.q_path, max_bai=50, today="2026-12-17", client=client)
+        summary = nc.run_research(goc, self.q_path, max_bai=50, today="2026-12-17", client=client, tap_chi_vn_path=self.tmp / "khong_co.json")
         self.assertEqual(summary["so_bai_moi"], 50)
         self.assertEqual(summary["theo_nguon"]["europe_pmc"], 35)
         self.assertEqual(summary["theo_nguon"]["openalex"], 15)
@@ -175,7 +223,7 @@ class TestNghienCuu(unittest.TestCase):
         err_429 = urllib.error.HTTPError("https://api.openalex.org/works", 429, "Too Many Requests", {}, None)
         goc = self.tmp / "run_429"
         client = FakeResearchClient(epmc_payload=self.epmc_fixture, oa_payload=err_429)
-        summary = nc.run_research(goc, self.q_path, today="2026-12-17", client=client)
+        summary = nc.run_research(goc, self.q_path, today="2026-12-17", client=client, tap_chi_vn_path=self.tmp / "khong_co.json")
         # OpenAlex gặp 429 ở q1 -> dừng ngay, KHÔNG gọi q2
         self.assertEqual(client.oa_calls, 1)
         self.assertTrue(any("OpenAlex" in e and "429" in e for e in summary["loi"]))
@@ -213,6 +261,144 @@ class TestNghienCuu(unittest.TestCase):
         for q in qs:
             self.assertTrue(q.get("epmc_query"))
             self.assertTrue(q.get("openalex_search"))
+
+    def test_9_oai_resumption_token_bilingual_pdf_and_robots_delay(self) -> None:
+        """OAI-PMH: đi hết resumptionToken, giữ tiêu đề/tóm tắt Việt+Anh, tìm link PDF OJS, Crawl-delay từ robots.txt, quyen_tep=noi_bo."""
+        p1_xml = (FIXTURE_DIR / "oai_trang1.xml").read_bytes()
+        p2_xml = (FIXTURE_DIR / "oai_trang2.xml").read_bytes()
+        bai_html = (FIXTURE_DIR / "ojs_bai_mau.html").read_text(encoding="utf-8")
+
+        tc_path = self.tmp / "tap_chi_vn.json"
+        tc_path.write_text(json.dumps([
+            {
+                "ma": "jfns",
+                "ten": "Tạp chí Dinh dưỡng và Thực phẩm",
+                "cong": "https://jfns.example/index.php/jfns/oai",
+                "lay_het": True,
+                "tu_ngay_dau": "2022-01-01",
+            }
+        ], ensure_ascii=False), encoding="utf-8")
+
+        client = FakeResearchClient(
+            oai_pages={"resumptionToken=tok_trang_2": p2_xml, "metadataPrefix=oai_dc": p1_xml},
+            html_pages={"https://jfns.example/index.php/jfns/article/view/704": bai_html},
+            robots_map={"https://jfns.example": "User-agent: *\nCrawl-delay: 20\nDisallow: /admin/\n"},
+        )
+        goc = self.tmp / "run_oai_1"
+        summary = nc.run_research(
+            goc,
+            REPO_ROOT / "cau_hoi_nghien_cuu.json",
+            today="2026-12-17",
+            client=client,
+            tap_chi_vn_path=tc_path,
+            chi_tap_chi_vn=True,
+        )
+        # --chi-tap-chi-vn không gọi Europe PMC / OpenAlex
+        self.assertEqual(client.epmc_calls, 0)
+        self.assertEqual(client.oa_calls, 0)
+        # Đi đủ 2 trang OAI (resumptionToken)
+        self.assertEqual(len(client.oai_calls), 2)
+        self.assertIn("tok_trang_2", client.oai_calls[1])
+        # Đọc đúng Crawl-delay=20 từ robots.txt giả (không gõ cứng)
+        self.assertTrue(all(d == 20.0 for _, d in client.recorded_delays))
+        # lay_het=True -> giữ đủ 3 bài hợp lệ (bỏ bài 707 status=deleted)
+        self.assertEqual(summary["tap_chi_vn"]["tong_da_doc"], 3)
+        self.assertEqual(summary["tap_chi_vn"]["tong_da_giu"], 3)
+        # Tìm đúng link PDF từ trang bài giả 704 -> /article/download/704/512
+        self.assertIn("https://jfns.example/index.php/jfns/article/download/704/512", client.ojs_pdf_downloads)
+        # Kiểm cấu trúc tệp & quyen_tep=noi_bo, quyen=cong_khai_tom_tat, giữ cả Việt + Anh
+        j704 = json.loads((goc / "nghien_cuu_vn" / "jfns" / "2026" / "704.json").read_text(encoding="utf-8"))
+        self.assertEqual(j704["quyen"], "cong_khai_tom_tat")
+        self.assertEqual(j704["quyen_tep"], "noi_bo")
+        self.assertIn("Nutritional status", " ".join(j704["tieu_de_khac"]))
+        self.assertIn("Cross-sectional study", j704["tom_tat"])
+        self.assertTrue((goc / "nghien_cuu_vn" / "jfns" / "2026" / "704.pdf").exists())
+
+    def test_10_oai_keyword_filter_diacritics_and_default_delay(self) -> None:
+        """OAI-PMH lay_het=False: lọc từ khóa có dấu & không dấu; robots không ghi Crawl-delay thì dùng 5s."""
+        p1_xml = (FIXTURE_DIR / "oai_trang1.xml").read_bytes()
+        p2_xml = (FIXTURE_DIR / "oai_trang2.xml").read_bytes()
+        tc_path = self.tmp / "tap_chi_vmj.json"
+        tc_path.write_text(json.dumps([
+            {
+                "ma": "tcncyh",
+                "ten": "Nghiên cứu Y học",
+                "cong": "https://tcncyh.example/index.php/tcncyh/oai",
+                "lay_het": False,
+                "tu_ngay_dau": "",
+            }
+        ], ensure_ascii=False), encoding="utf-8")
+
+        client = FakeResearchClient(
+            oai_pages={"resumptionToken=tok_trang_2": p2_xml, "metadataPrefix=oai_dc": p1_xml},
+            robots_map={"https://tcncyh.example": "User-agent: *\nDisallow: /login\n"},
+        )
+        goc = self.tmp / "run_oai_kw"
+        summary = nc.run_research(
+            goc,
+            REPO_ROOT / "cau_hoi_nghien_cuu.json",
+            today="2026-12-17",
+            client=client,
+            tap_chi_vn_path=tc_path,
+            chi_tap_chi_vn=True,
+        )
+        # Đọc 3 bài: giữ 704 (có dấu 'dinh dưỡng') và 706 (không dấu 'tinh trang dinh duong'), loại 705 (khớp gối)
+        self.assertEqual(summary["tap_chi_vn"]["tong_da_doc"], 3)
+        self.assertEqual(summary["tap_chi_vn"]["tong_da_giu"], 2)
+        self.assertEqual(client.get_domain_delay("https://tcncyh.example/index.php/tcncyh/oai"), 5.0)
+
+    def test_11_oai_pdf_cap_60_and_blocked_portal_resilience(self) -> None:
+        """Trần 60 PDF/đêm (ưu tiên bài mới trước) + cổng lỗi ghi 'tap_chi_vn: bị chặn từ máy này' và bot không dừng."""
+        # Sinh 65 bài từ 2022 đến 2026
+        recs_xml = []
+        for i in range(65):
+            nam = 2022 + (i % 5)
+            ngay = f"{nam}-{(i % 12) + 1:02d}-10"
+            recs_xml.append(
+                f"<record><header><identifier>oai:ok:{i}</identifier><datestamp>{ngay}</datestamp></header>"
+                f"<metadata><oai_dc:dc xmlns:oai_dc='http://www.openarchives.org/OAI/2.0/oai_dc/' xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+                f"<dc:title>Dinh duong bai {i}</dc:title><dc:date>{ngay}</dc:date>"
+                f"<dc:identifier>https://ok.example/index.php/jfns/article/view/{1000 + i}</dc:identifier>"
+                f"</oai_dc:dc></metadata></record>"
+            )
+        big_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            "<OAI-PMH xmlns='http://www.openarchives.org/OAI/2.0/'><ListRecords>"
+            + "".join(recs_xml)
+            + "</ListRecords></OAI-PMH>"
+        ).encode("utf-8")
+
+        tc_path = self.tmp / "tap_chi_2.json"
+        tc_path.write_text(json.dumps([
+            {"ma": "bi_chan", "ten": "Cổng lỗi", "cong": "https://blocked.example/oai", "lay_het": True, "tu_ngay_dau": "2022-01-01"},
+            {"ma": "jfns", "ten": "Cổng tốt", "cong": "https://ok.example/index.php/jfns/oai", "lay_het": True, "tu_ngay_dau": "2022-01-01"},
+        ], ensure_ascii=False), encoding="utf-8")
+
+        client = FakeResearchClient(
+            oai_pages={
+                "blocked.example": urllib.error.URLError(ssl.SSLError("SSL handshake failed")),
+                "ok.example": big_xml,
+            },
+            robots_map={"https://ok.example": "User-agent: *\nCrawl-delay: 20\n"},
+        )
+        goc = self.tmp / "run_oai_cap60"
+        summary = nc.run_research(
+            goc,
+            REPO_ROOT / "cau_hoi_nghien_cuu.json",
+            today="2026-12-17",
+            client=client,
+            tap_chi_vn_path=tc_path,
+            chi_tap_chi_vn=True,
+            vn_max_pdf=60,
+        )
+        # Cổng 1 lỗi phải ghi rõ "tap_chi_vn: bị chặn từ máy này" nhưng cổng 2 vẫn chạy tiếp!
+        self.assertTrue(any("tap_chi_vn: bị chặn từ máy này" in e for e in summary["loi"]))
+        self.assertEqual(summary["tap_chi_vn"]["tong_da_giu"], 65)
+        self.assertEqual(summary["tap_chi_vn"]["tong_pdf_tai"], 60)
+        self.assertEqual(summary["tap_chi_vn"]["con_cho_pdf"], 5)
+        # Bài tải đầu tiên phải là bài năm 2026 (ưu tiên bài mới trước)
+        state = json.loads((goc / "trang_thai_nghien_cuu.json").read_text(encoding="utf-8"))
+        self.assertTrue(all(str(x["ngay"]).startswith("2022") for x in state["hang_doi_pdf_vn"]))
 
 
 if __name__ == "__main__":

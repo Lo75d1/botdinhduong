@@ -19,9 +19,13 @@ on:
         type: boolean
         default: false
       nghien_cuu:
-        description: "Chạy kèm mô-đun nghiên cứu (Europe PMC + OpenAlex)"
+        description: "Chạy kèm mô-đun nghiên cứu (Europe PMC + OpenAlex + tạp chí VN)"
         type: boolean
         default: true
+      chi_tap_chi_vn:
+        description: "Chỉ chạy phần tạp chí VN OAI-PMH (--chi-tap-chi-vn)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -94,6 +98,7 @@ jobs:
           BO_NUOC: ${{ github.event.inputs.bo_nuoc || '' }}
           CHI_LIET_KE: ${{ github.event.inputs.chi_liet_ke || '0' }}
           NGHIEN_CUU: ${{ github.event.inputs.nghien_cuu != 'false' && '1' || '0' }}
+          CHI_TAP_CHI_VN: ${{ github.event.inputs.chi_tap_chi_vn || '0' }}
           PY: python
         run: bash chay_dem.sh
 

@@ -691,7 +691,8 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
         warnings_list.append(f"Đã chạm trần 500 MB/ngày ({downloaded_today / (1024**2):.1f} MB trong cho_day/{today}) — NGỪNG TẢI.")
         stopped_reason = "daily_cap"
 
-    if not stopped_reason:
+    chi_tap_chi_vn = bool(getattr(args, "chi_tap_chi_vn", False))
+    if not stopped_reason and not chi_tap_chi_vn:
         for src in targets:
             if time.monotonic() >= soft_deadline:
                 stopped_reason = f"Chạm ngưỡng thời gian {args.max_phut} phút"
@@ -873,12 +874,19 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
                 new_docs.append(entry)
 
     research_summary: dict | None = None
-    if getattr(args, "nghien_cuu", False):
+    if getattr(args, "nghien_cuu", False) or chi_tap_chi_vn:
         import nghien_cuu as nc_mod
         cau_hoi_p = pathlib.Path(getattr(args, "cau_hoi", "") or pathlib.Path(__file__).with_name("cau_hoi_nghien_cuu.json"))
+        tap_chi_p = pathlib.Path(getattr(args, "tap_chi_vn", "") or pathlib.Path(__file__).with_name("tap_chi_vn.json"))
         max_bai = getattr(args, "max_bai", nc_mod.DEFAULT_MAX_ARTICLES)
+        vn_max_meta = nc_mod.DEFAULT_VN_MAX_META
+        vn_max_first = nc_mod.DEFAULT_VN_FIRST_BACKFILL_META
+        vn_max_pdf = getattr(args, "vn_max_pdf", nc_mod.DEFAULT_VN_MAX_PDF)
         if args.thu:
             max_bai = min(max_bai, 5)
+            vn_max_meta = 5
+            vn_max_first = 5
+            vn_max_pdf = min(vn_max_pdf, 2)
         rem_daily = max(0, MAX_DAILY_BYTES - downloaded_today)
         if cau_hoi_p.exists():
             research_summary = nc_mod.run_research(
@@ -888,6 +896,11 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
                 remaining_daily_bytes=rem_daily,
                 kho=args.kho,
                 today=today,
+                tap_chi_vn_path=tap_chi_p,
+                chi_tap_chi_vn=chi_tap_chi_vn,
+                vn_max_meta=vn_max_meta,
+                vn_first_backfill_meta=vn_max_first,
+                vn_max_pdf=vn_max_pdf,
             )
             downloaded_session += research_summary.get("bytes_pdf", 0)
             downloaded_today += research_summary.get("bytes_pdf", 0)
@@ -965,9 +978,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ep-quet", action="store_true", help="Vẫn trích link kể cả khi hash trang chưa đổi")
     p.add_argument("--nuoc", default="", help="Chỉ đào các nước này (vd: VN hoặc VN,INTL; trống = mọi nước)")
     p.add_argument("--bo-nuoc", default="", help="Bỏ qua các nước này (vd: VN; trống = không bỏ)")
-    p.add_argument("--nghien-cuu", action="store_true", help="Chạy kèm mô-đun đào nghiên cứu (Europe PMC + OpenAlex)")
+    p.add_argument("--nghien-cuu", action="store_true", help="Chạy kèm mô-đun đào nghiên cứu (Europe PMC + OpenAlex + tạp chí VN)")
+    p.add_argument("--chi-tap-chi-vn", action="store_true", help="Chỉ chạy phần tạp chí VN OAI-PMH (để chạy độc lập trên server nếu cần)")
     p.add_argument("--cau-hoi", default="", help="Đường dẫn cau_hoi_nghien_cuu.json")
-    p.add_argument("--max-bai", type=int, default=50, help="Trần bài nghiên cứu mỗi đêm (mặc định 50; --thu tối đa 5)")
+    p.add_argument("--tap-chi-vn", default="", help="Đường dẫn tap_chi_vn.json")
+    p.add_argument("--max-bai", type=int, default=50, help="Trần bài nghiên cứu quốc tế mỗi đêm (mặc định 50; --thu tối đa 5)")
+    p.add_argument("--vn-max-pdf", type=int, default=60, help="Trần PDF tạp chí VN mỗi đêm (mặc định 60)")
     return p.parse_args(argv)
 
 

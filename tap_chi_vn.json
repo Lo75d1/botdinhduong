@@ -1,0 +1,23 @@
+[
+  {
+    "ma": "jfns",
+    "ten": "Tạp chí Dinh dưỡng và Thực phẩm",
+    "cong": "https://tapchidinhduongthucpham.org.vn/index.php/jfns/oai",
+    "lay_het": true,
+    "tu_ngay_dau": "2022-01-01"
+  },
+  {
+    "ma": "vmj",
+    "ten": "Tạp chí Y học Việt Nam",
+    "cong": "https://tapchiyhocvietnam.vn/index.php/vmj/oai",
+    "lay_het": false,
+    "tu_ngay_dau": ""
+  },
+  {
+    "ma": "tcncyh",
+    "ten": "Tạp chí Nghiên cứu Y học",
+    "cong": "https://tapchinghiencuuyhoc.vn/index.php/tcncyh/oai",
+    "lay_het": false,
+    "tu_ngay_dau": ""
+  }
+]

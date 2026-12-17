@@ -24,9 +24,13 @@ import ssl
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.robotparser
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from typing import Any
 
 EPMC_API_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
@@ -35,15 +39,242 @@ USER_AGENT = "NutritionResearchArchiver/1.0 (non-commercial automated checker)"
 
 EPMC_DELAY_SEC = 1.0
 OPENALEX_DELAY_SEC = 0.55  # <= 2 lần/giây
+OAI_DEFAULT_DELAY_SEC = 5.0
 HTTP_TIMEOUT_SEC = 25
 CHUNK_SIZE = 64 * 1024
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_DAILY_BYTES = 500 * 1024 * 1024
 DEFAULT_MAX_ARTICLES = 50
+DEFAULT_VN_MAX_META = 300
+DEFAULT_VN_FIRST_BACKFILL_META = 1000
+DEFAULT_VN_MAX_PDF = 60
 DEFAULT_LOOKBACK_DAYS = 30
 STOP_HTTP_CODES = (429, 503)
 
 SSL_CTX = ssl.create_default_context()
+try:
+    SSL_CTX.set_ciphers("DEFAULT@SECLEVEL=1")
+except ssl.SSLError:
+    pass
+
+
+def bo_dau(text: str | None) -> str:
+    """Bỏ dấu tiếng Việt, chuyển chữ thường và gom khoảng trắng."""
+    if not text:
+        return ""
+    s = str(text).replace("đ", "d").replace("Đ", "D")
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", s.lower()).strip()
+
+
+def parse_robots_crawl_delay(
+    robots_text: str,
+    user_agent: str = USER_AGENT,
+    default_delay: float = OAI_DEFAULT_DELAY_SEC,
+) -> float:
+    """Đọc Crawl-delay từ nội dung robots.txt (không gõ cứng; không có thì dùng default_delay)."""
+    if not robots_text:
+        return default_delay
+    try:
+        rp = urllib.robotparser.RobotFileParser()
+        rp.parse(robots_text.splitlines())
+        cd = rp.crawl_delay(user_agent)
+        if cd is None:
+            cd = rp.crawl_delay("*")
+        if cd is not None and float(cd) > 0:
+            return float(cd)
+    except Exception:
+        pass
+    # Fallback parse thủ công theo block User-agent
+    in_star = False
+    for raw_line in robots_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("user-agent:"):
+            ua = line.split(":", 1)[1].strip().lower()
+            in_star = (ua == "*" or ua in user_agent.lower())
+        elif in_star and low.startswith("crawl-delay:"):
+            val_s = line.split(":", 1)[1].strip()
+            try:
+                val = float(val_s)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return default_delay
+
+
+def extract_ojs_article_id(url: str) -> str:
+    m = re.search(r"/article/view/(\d+)", str(url or ""))
+    return m.group(1) if m else ""
+
+
+class _HrefCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.hrefs.append(href.strip())
+
+
+def extract_ojs_pdf_url(article_url: str, html_text: str) -> str:
+    """Tìm link toàn văn OJS /article/view/<id>/<galley> và đổi sang /article/download/<id>/<galley>."""
+    if not html_text:
+        return ""
+    art_id = extract_ojs_article_id(article_url)
+    parser = _HrefCollector()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+
+    candidates = list(parser.hrefs)
+    # Bổ sung quét regex phòng trường hợp HTML không chuẩn
+    for m in re.finditer(r"https?://[^\s\"'<>]+/article/(?:view|download)/\d+/\d+", html_text):
+        candidates.append(m.group(0))
+
+    for href in candidates:
+        full = urllib.parse.urljoin(article_url, href)
+        m_dl = re.search(r"(/article/download/(\d+)/(\d+))", full)
+        if m_dl and (not art_id or m_dl.group(2) == art_id):
+            return full
+        m_vw = re.search(r"(/article/view/(\d+)/(\d+))", full)
+        if m_vw and (not art_id or m_vw.group(2) == art_id):
+            return full.replace("/article/view/", "/article/download/", 1)
+    return ""
+
+
+def parse_oai_list_records(xml_bytes: bytes) -> tuple[list[dict[str, Any]], str]:
+    """Phân tích XML trả về từ OAI-PMH ListRecords (oai_dc). Trả (records, resumption_token)."""
+    root = ET.fromstring(xml_bytes)
+    ns = {
+        "oai": "http://www.openarchives.org/OAI/2.0/",
+        "dc": "http://purl.org/dc/elements/1.1/",
+    }
+    records: list[dict[str, Any]] = []
+    for rec in root.findall(".//oai:record", ns):
+        hdr = rec.find("oai:header", ns)
+        if hdr is not None and (hdr.attrib.get("status") or "").lower() == "deleted":
+            continue
+        oai_id = (hdr.findtext("oai:identifier", default="", namespaces=ns) if hdr is not None else "").strip()
+        datestamp = (hdr.findtext("oai:datestamp", default="", namespaces=ns) if hdr is not None else "").strip()
+        meta = rec.find("oai:metadata", ns)
+        if meta is None:
+            continue
+
+        titles = [
+            re.sub(r"\s+", " ", (el.text or "")).strip()
+            for el in meta.findall(".//dc:title", ns)
+            if (el.text or "").strip()
+        ]
+        if not titles:
+            continue
+        creators = [
+            re.sub(r"\s+", " ", (el.text or "")).strip()
+            for el in meta.findall(".//dc:creator", ns)
+            if (el.text or "").strip()
+        ][:10]
+        descs = [
+            re.sub(r"\s+", " ", (el.text or "")).strip()
+            for el in meta.findall(".//dc:description", ns)
+            if (el.text or "").strip()
+        ]
+        dates = [
+            (el.text or "").strip()
+            for el in meta.findall(".//dc:date", ns)
+            if (el.text or "").strip()
+        ]
+        idents = [
+            (el.text or "").strip()
+            for el in meta.findall(".//dc:identifier", ns)
+            if (el.text or "").strip()
+        ]
+        langs = [
+            (el.text or "").strip().lower()
+            for el in meta.findall(".//dc:language", ns)
+            if (el.text or "").strip()
+        ]
+        rights = [
+            re.sub(r"\s+", " ", (el.text or "")).strip()
+            for el in meta.findall(".//dc:rights", ns)
+            if (el.text or "").strip()
+        ]
+
+        url_goc = ""
+        doi = ""
+        for ident in idents:
+            if not url_goc and ident.startswith(("http://", "https://")) and "/article/view/" in ident:
+                url_goc = ident
+            elif not doi and (ident.lower().startswith("10.") or "doi.org/10." in ident.lower()):
+                doi = normalize_doi(ident)
+        if not url_goc:
+            for ident in idents:
+                if ident.startswith(("http://", "https://")):
+                    url_goc = ident
+                    break
+
+        ngay = dates[0] if dates else datestamp[:10]
+        nam = _safe_year(ngay)
+        tom_tat = "\n\n".join(descs)
+        tieu_de_chinh = titles[0]
+        tieu_de_khac = titles[1:] if len(titles) > 1 else []
+
+        records.append({
+            "oai_id": oai_id,
+            "tieu_de": tieu_de_chinh,
+            "tieu_de_khac": tieu_de_khac,
+            "tac_gia": creators,
+            "nam": nam,
+            "ngay": ngay,
+            "doi": doi,
+            "url_goc": url_goc,
+            "tom_tat": tom_tat,
+            "cac_tom_tat": descs,
+            "ngon_ngu": langs[0][:5] if langs else "vi",
+            "giay_phep": "; ".join(rights),
+            "thiet_ke": infer_thiet_ke([], " ".join(titles), tom_tat),
+        })
+
+    tok_el = root.find(".//oai:resumptionToken", ns)
+    token = (tok_el.text or "").strip() if tok_el is not None and tok_el.text else ""
+    return records, token
+
+
+def match_vn_keywords(text: str, questions: list[dict[str, Any]]) -> list[str]:
+    """Khớp từ khóa Việt/Anh trên chữ đã bỏ dấu từ cau_hoi_nghien_cuu.json."""
+    norm = bo_dau(text)
+    if not norm:
+        return []
+    matched: list[str] = []
+    for q in questions:
+        q_ma = q.get("ma")
+        if not q_ma:
+            continue
+        kws = list(q.get("tu_khoa_vn") or [])
+        # Bổ sung từ khóa tiếng Anh chính từ openalex_search (từ >= 5 ký tự)
+        oa_s = str(q.get("openalex_search") or "")
+        for w in re.findall(r"[a-zA-Z][a-zA-Z0-9-]{4,}", oa_s):
+            lw = w.lower()
+            if lw not in ("vietnam", "southeast", "adult", "health", "study", "women", "child"):
+                kws.append(lw)
+        hit = False
+        for kw in kws:
+            nkw = bo_dau(kw)
+            if not nkw:
+                continue
+            if re.search(rf"(?<![a-z0-9]){re.escape(nkw)}(?![a-z0-9])", norm):
+                hit = True
+                break
+        if hit:
+            matched.append(q_ma)
+    return matched
 
 
 def normalize_doi(doi: str | None) -> str:
@@ -353,12 +584,13 @@ def merge_article_records(base: dict[str, Any], extra: dict[str, Any]) -> None:
 
 
 class ResearchClient:
-    """HTTP client tối giản cho Europe PMC và OpenAlex (stdlib-only, giãn cách đúng luật)."""
+    """HTTP client tối giản cho Europe PMC, OpenAlex và OAI-PMH tạp chí VN (stdlib-only)."""
 
     def __init__(self, epmc_delay: float = EPMC_DELAY_SEC, openalex_delay: float = OPENALEX_DELAY_SEC) -> None:
         self.epmc_delay = epmc_delay
         self.openalex_delay = openalex_delay
         self._last_ts: dict[str, float] = {}
+        self._domain_delays: dict[str, float] = {}
 
     def _wait(self, bucket: str, delay: float) -> None:
         if delay <= 0:
@@ -370,6 +602,85 @@ class ResearchClient:
             if wait > 0:
                 time.sleep(wait)
         self._last_ts[bucket] = time.monotonic()
+
+    def fetch_robots_txt(self, origin: str) -> str:
+        req = urllib.request.Request(f"{origin}/robots.txt", headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=15, context=SSL_CTX) as resp:
+            return resp.read(256 * 1024).decode("utf-8", errors="replace")
+
+    def get_domain_delay(self, url: str) -> float:
+        """Đọc robots.txt mỗi lượt cho tên miền, trả Crawl-delay (mặc định 5s nếu không ghi)."""
+        parsed = urllib.parse.urlparse(url)
+        dom = parsed.netloc.lower()
+        if dom not in self._domain_delays:
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            try:
+                raw = self.fetch_robots_txt(origin)
+                self._domain_delays[dom] = parse_robots_crawl_delay(raw, USER_AGENT, OAI_DEFAULT_DELAY_SEC)
+            except Exception:
+                self._domain_delays[dom] = OAI_DEFAULT_DELAY_SEC
+        return self._domain_delays[dom]
+
+    def _wait_domain(self, url: str, min_delay: float = 0.0) -> float:
+        dom = urllib.parse.urlparse(url).netloc.lower()
+        delay = max(self.get_domain_delay(url), min_delay)
+        self._wait(f"dom:{dom}", delay)
+        return delay
+
+    def fetch_oai_xml(self, url: str) -> bytes:
+        self._wait_domain(url, min_delay=2.0)
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/xml, text/xml"})
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC, context=SSL_CTX) as resp:
+            return resp.read(8 * 1024 * 1024)
+
+    def fetch_html(self, url: str) -> tuple[str, str]:
+        self._wait_domain(url)
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC, context=SSL_CTX) as resp:
+            final_url = resp.geturl()
+            raw = resp.read(2 * 1024 * 1024)
+        return final_url, raw.decode("utf-8", errors="replace")
+
+    def download_ojs_pdf(self, url: str, dest: pathlib.Path, max_bytes: int) -> int:
+        """Tải PDF từ OJS: tôn trọng Crawl-delay, chỉ nhận Content-Type application/pdf và %PDF."""
+        self._wait_domain(url)
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC + 15, context=SSL_CTX) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "application/pdf" not in ctype:
+                raise ValueError(f"Content-Type không phải application/pdf ({ctype or 'trống'})")
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit() and int(cl) > max_bytes:
+                raise ValueError(f"PDF vượt trần dung lượng ({int(cl)} > {max_bytes})")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(".pdf.part")
+            total = 0
+            checked = False
+            try:
+                with open(tmp, "wb") as fout:
+                    while True:
+                        chunk = resp.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        if not checked:
+                            if not chunk.startswith(b"%PDF"):
+                                raise ValueError("Nội dung không phải PDF (%PDF)")
+                            checked = True
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(f"PDF vượt trần {max_bytes // (1024 * 1024)} MB")
+                        fout.write(chunk)
+                if total == 0:
+                    raise ValueError("PDF rỗng")
+                os.replace(tmp, dest)
+                return total
+            except Exception:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                raise
 
     def _get_json(self, url: str, bucket: str, delay: float) -> dict[str, Any]:
         self._wait(bucket, delay)
@@ -436,12 +747,13 @@ class ResearchClient:
                 raise
 
 
-def load_known_research(jsonl_path: pathlib.Path) -> tuple[set[str], set[str]]:
-    """Nạp tập DOI và PMID đã có từ nghien_cuu.jsonl."""
+def load_known_research(jsonl_path: pathlib.Path) -> tuple[set[str], set[str], set[str]]:
+    """Nạp tập DOI, PMID và url_goc đã có từ nghien_cuu.jsonl."""
     dois: set[str] = set()
     pmids: set[str] = set()
+    urls: set[str] = set()
     if not jsonl_path.exists():
-        return dois, pmids
+        return dois, pmids, urls
     for line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
@@ -452,11 +764,23 @@ def load_known_research(jsonl_path: pathlib.Path) -> tuple[set[str], set[str]]:
             continue
         d = normalize_doi(obj.get("doi"))
         p = normalize_pmid(obj.get("pmid"))
+        u = str(obj.get("url_goc") or "").strip()
         if d:
             dois.add(d)
         if p:
             pmids.add(p)
-    return dois, pmids
+        if u:
+            urls.add(u)
+    return dois, pmids, urls
+
+
+def load_vn_journals(path: pathlib.Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("tap_chi_vn.json phải là mảng JSON")
+    return [j for j in raw if isinstance(j, dict) and j.get("ma") and j.get("cong")]
 
 
 def load_questions(path: pathlib.Path) -> list[dict[str, Any]]:
@@ -471,12 +795,29 @@ def format_research_report_section(summary: dict[str, Any]) -> list[str]:
     lines = [
         "## Nghiên cứu",
         f"- **Khoảng ngày lọc:** `{summary['tu_ngay']}` → `{summary['den_ngay']}`",
-        f"- **Bài mới:** {summary['so_bai_moi']} (trần {summary['tran_bai']}/đêm) | **PDF OA tải về:** {summary['so_pdf_tai']} ({summary['bytes_pdf'] / (1024 * 1024):.2f} MB)",
-        f"- **Theo nguồn:** Europe PMC: {summary['theo_nguon'].get('europe_pmc', 0)} | OpenAlex: {summary['theo_nguon'].get('openalex', 0)} | Có ở cả 2 nguồn: {summary['theo_nguon'].get('ca_hai', 0)}",
     ]
-    if summary.get("theo_cau_hoi"):
-        parts = [f"`{k}`: {v}" for k, v in sorted(summary["theo_cau_hoi"].items())]
-        lines.append("- **Theo câu hỏi:** " + ", ".join(parts))
+    if not summary.get("chi_tap_chi_vn"):
+        lines.extend([
+            f"- **Quốc tế (Europe PMC + OpenAlex):** {summary['so_bai_moi']} bài mới (trần {summary['tran_bai']}/đêm) | **PDF OA:** {summary['so_pdf_tai']} ({summary['bytes_pdf'] / (1024 * 1024):.2f} MB)",
+            f"- **Theo nguồn quốc tế:** Europe PMC: {summary['theo_nguon'].get('europe_pmc', 0)} | OpenAlex: {summary['theo_nguon'].get('openalex', 0)} | Có ở cả 2 nguồn: {summary['theo_nguon'].get('ca_hai', 0)}",
+        ])
+        if summary.get("theo_cau_hoi"):
+            parts = [f"`{k}`: {v}" for k, v in sorted(summary["theo_cau_hoi"].items())]
+            lines.append("- **Theo câu hỏi:** " + ", ".join(parts))
+
+    vn = summary.get("tap_chi_vn")
+    if vn is not None:
+        lines.append(
+            f"- **Tạp chí VN (OAI-PMH):** đọc {vn['tong_da_doc']} | giữ mới {vn['tong_da_giu']} | "
+            f"PDF nội bộ tải {vn['tong_pdf_tai']}/{vn['tran_pdf']} ({vn['bytes_pdf'] / (1024 * 1024):.2f} MB) | "
+            f"còn chờ tải PDF: {vn['con_cho_pdf']}"
+        )
+        for ma, st in sorted((vn.get("theo_tap_chi") or {}).items()):
+            lines.append(
+                f"  - `{ma}` (Crawl-delay {st['delay']:.0f}s): đọc {st['da_doc']}, giữ {st['da_giu']}, PDF {st['pdf_tai']}"
+                + (f" — {st['trang_thai']}" if st.get("trang_thai") else "")
+            )
+
     if summary.get("loi"):
         lines.append("- **Lỗi / dừng sớm:**")
         for err in summary["loi"]:
@@ -484,6 +825,251 @@ def format_research_report_section(summary: dict[str, Any]) -> list[str]:
     else:
         lines.append("- **Lỗi:** *(Không có)*")
     return lines
+
+
+def run_vn_journals(
+    goc: pathlib.Path,
+    tap_chi_path: pathlib.Path,
+    questions: list[dict[str, Any]],
+    known_dois: set[str],
+    known_pmids: set[str],
+    known_urls: set[str],
+    prev_state: dict[str, Any],
+    *,
+    today_str: str,
+    remaining_daily_bytes: int,
+    max_meta_normal: int = DEFAULT_VN_MAX_META,
+    max_meta_first_backfill: int = DEFAULT_VN_FIRST_BACKFILL_META,
+    max_pdf: int = DEFAULT_VN_MAX_PDF,
+    kho: bool = False,
+    client: ResearchClient,
+    errors: list[str],
+) -> dict[str, Any]:
+    """Đào nguồn thứ 3: tạp chí VN qua OAI-PMH (tôn trọng Crawl-delay từ robots.txt, tải PDF nội bộ)."""
+    journals = load_vn_journals(tap_chi_path)
+    vn_state = prev_state.setdefault("tap_chi_vn", {})
+    pdf_queue: list[dict[str, Any]] = list(prev_state.get("hang_doi_pdf_vn") or [])
+    queued_keys = {str(x.get("url_goc") or "") for x in pdf_queue if isinstance(x, dict)}
+
+    jsonl_path = goc / "nghien_cuu.jsonl"
+    out_root = goc / "nghien_cuu_vn"
+    today_date = dt.date.fromisoformat(today_str)
+
+    theo_tap_chi: dict[str, dict[str, Any]] = {}
+    tong_da_doc = 0
+    tong_da_giu = 0
+    new_vn_records: list[dict[str, Any]] = []
+
+    for j in journals:
+        ma = j["ma"]
+        ten = j.get("ten") or ma
+        cong = str(j["cong"]).strip()
+        lay_het = bool(j.get("lay_het"))
+        tu_ngay_dau = str(j.get("tu_ngay_dau") or "").strip()
+
+        j_state = vn_state.get(ma) if isinstance(vn_state.get(ma), dict) else {}
+        lan_dau = not bool(j_state.get("lan_chay_cuoi"))
+        if not lan_dau:
+            from_date = str(j_state["lan_chay_cuoi"])
+        elif lay_het and tu_ngay_dau:
+            from_date = tu_ngay_dau
+        else:
+            from_date = (today_date - dt.timedelta(days=DEFAULT_LOOKBACK_DAYS)).isoformat()
+
+        meta_cap = max_meta_first_backfill if (lay_het and lan_dau) else max_meta_normal
+        da_doc = 0
+        da_giu = 0
+        delay_used = client.get_domain_delay(cong)
+        theo_tap_chi[ma] = {"da_doc": 0, "da_giu": 0, "pdf_tai": 0, "delay": delay_used, "trang_thai": ""}
+
+        # Đi hết resumptionToken cho tới khi hết hoặc chạm meta_cap
+        token = ""
+        first_page = True
+        blocked = False
+        while da_giu < meta_cap:
+            if first_page:
+                q_url = f"{cong}?{urllib.parse.urlencode({'verb': 'ListRecords', 'metadataPrefix': 'oai_dc', 'from': from_date})}"
+                first_page = False
+            elif token:
+                q_url = f"{cong}?{urllib.parse.urlencode({'verb': 'ListRecords', 'resumptionToken': token})}"
+            else:
+                break
+
+            try:
+                xml_bytes = client.fetch_oai_xml(q_url)
+            except Exception as exc:
+                errors.append(f"tap_chi_vn: bị chặn từ máy này (`{ma}` — {exc})")
+                theo_tap_chi[ma]["trang_thai"] = "bị chặn từ máy này"
+                blocked = True
+                break
+
+            try:
+                recs, next_token = parse_oai_list_records(xml_bytes)
+            except ET.ParseError as pe:
+                errors.append(f"tap_chi_vn: lỗi XML tại `{ma}` ({pe})")
+                theo_tap_chi[ma]["trang_thai"] = "lỗi XML"
+                break
+
+            for rec in recs:
+                da_doc += 1
+                doi = rec["doi"]
+                url_goc = rec["url_goc"]
+                if (doi and doi in known_dois) or (url_goc and url_goc in known_urls):
+                    continue
+
+                if lay_het:
+                    cau_hoi = match_vn_keywords(f"{rec['tieu_de']} {' '.join(rec['tieu_de_khac'])} {rec['tom_tat']}", questions)
+                    if not cau_hoi:
+                        cau_hoi = ["tap_chi_vn_lay_het"]
+                else:
+                    cau_hoi = match_vn_keywords(f"{rec['tieu_de']} {' '.join(rec['tieu_de_khac'])} {rec['tom_tat']}", questions)
+                    if not cau_hoi:
+                        continue
+
+                art_id = extract_ojs_article_id(url_goc)
+                stem = art_id if art_id else clean_filename_stem("", doi, rec["tieu_de"])
+                nam = rec["nam"]
+                json_rel = f"nghien_cuu_vn/{ma}/{nam}/{stem}.json"
+
+                record_out = {
+                    "tieu_de": rec["tieu_de"],
+                    "tieu_de_khac": rec["tieu_de_khac"],
+                    "tac_gia": rec["tac_gia"],
+                    "tap_chi": ten,
+                    "ma_tap_chi": ma,
+                    "nam": nam,
+                    "ngay": rec["ngay"],
+                    "doi": doi,
+                    "pmid": "",
+                    "pmcid": "",
+                    "tom_tat": rec["tom_tat"],
+                    "loai_bai": ["journal_article_vn"],
+                    "thiet_ke": rec["thiet_ke"],
+                    "ngon_ngu": rec["ngon_ngu"],
+                    "truy_cap_mo": True,
+                    "giay_phep": rec["giay_phep"],
+                    "quyen": "cong_khai_tom_tat",
+                    "quyen_tep": "noi_bo",
+                    "url_goc": url_goc,
+                    "cau_hoi": cau_hoi,
+                    "nguon": [f"tap_chi_vn:{ma}"],
+                }
+
+                if not kho:
+                    dest_json = out_root / ma / str(nam) / f"{stem}.json"
+                    dest_json.parent.mkdir(parents=True, exist_ok=True)
+                    dest_json.write_text(json.dumps(record_out, ensure_ascii=False, indent=2), encoding="utf-8")
+                    with open(jsonl_path, "a", encoding="utf-8") as jf:
+                        idx_row = {
+                            "id": f"{ma}_{stem}",
+                            "doi": doi,
+                            "pmid": "",
+                            "pmcid": "",
+                            "url_goc": url_goc,
+                            "tieu_de": rec["tieu_de"],
+                            "nam": nam,
+                            "ngay": rec["ngay"],
+                            "thiet_ke": rec["thiet_ke"],
+                            "quyen": "cong_khai_tom_tat",
+                            "quyen_tep": "noi_bo",
+                            "nguon": [f"tap_chi_vn:{ma}"],
+                            "cau_hoi": cau_hoi,
+                            "duong_drive": json_rel,
+                            "duong_drive_pdf": "",
+                            "ngay_ghi": today_str,
+                        }
+                        jf.write(json.dumps(idx_row, ensure_ascii=False) + "\n")
+
+                if doi:
+                    known_dois.add(doi)
+                if url_goc:
+                    known_urls.add(url_goc)
+                    if url_goc not in queued_keys:
+                        pdf_queue.append({
+                            "ma_tap_chi": ma,
+                            "nam": nam,
+                            "stem": stem,
+                            "ngay": rec["ngay"] or f"{nam}-01-01",
+                            "url_goc": url_goc,
+                        })
+                        queued_keys.add(url_goc)
+
+                new_vn_records.append(record_out)
+                da_giu += 1
+                if da_giu >= meta_cap:
+                    break
+
+            token = next_token
+            if not token:
+                break
+
+        theo_tap_chi[ma]["da_doc"] = da_doc
+        theo_tap_chi[ma]["da_giu"] = da_giu
+        tong_da_doc += da_doc
+        tong_da_giu += da_giu
+        if not blocked and not kho:
+            vn_state[ma] = {"lan_chay_cuoi": today_str}
+
+    # === Tải PDF nội bộ từ hàng đợi (ưu tiên bài mới trước, trần 60 PDF/đêm & 500 MB/ngày) ===
+    pdf_queue.sort(key=lambda x: str(x.get("ngay") or ""), reverse=True)
+    tong_pdf_tai = 0
+    bytes_pdf = 0
+    rem_bytes = max(0, remaining_daily_bytes)
+    still_pending: list[dict[str, Any]] = []
+
+    if not kho:
+        for item in pdf_queue:
+            if tong_pdf_tai >= max_pdf or rem_bytes <= 0:
+                still_pending.append(item)
+                continue
+            ma = item["ma_tap_chi"]
+            nam = item["nam"]
+            stem = item["stem"]
+            url_goc = item["url_goc"]
+            pdf_dest = out_root / ma / str(nam) / f"{stem}.pdf"
+            if pdf_dest.exists():
+                continue
+            try:
+                final_art_url, html_text = client.fetch_html(url_goc)
+                pdf_url = extract_ojs_pdf_url(final_art_url, html_text)
+                if not pdf_url:
+                    errors.append(f"tap_chi_vn: không tìm thấy link PDF cho `{ma}/{stem}` ({url_goc})")
+                    continue
+                sz = client.download_ojs_pdf(pdf_url, pdf_dest, min(MAX_FILE_BYTES, rem_bytes))
+                tong_pdf_tai += 1
+                bytes_pdf += sz
+                rem_bytes -= sz
+                if ma in theo_tap_chi:
+                    theo_tap_chi[ma]["pdf_tai"] += 1
+                # Cập nhật tệp JSON bài viết kèm đường dẫn PDF và quyen_tep = noi_bo
+                json_dest = out_root / ma / str(nam) / f"{stem}.json"
+                if json_dest.exists():
+                    try:
+                        obj = json.loads(json_dest.read_text(encoding="utf-8"))
+                        obj["tep_pdf"] = f"nghien_cuu_vn/{ma}/{nam}/{stem}.pdf"
+                        obj["quyen_tep"] = "noi_bo"
+                        json_dest.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+            except Exception as exc:
+                errors.append(f"tap_chi_vn: bị chặn từ máy này khi tải PDF `{ma}/{stem}` ({exc})")
+                # Giữ lại để thử lại đêm sau nếu lỗi mạng/chặn tạm thời
+                still_pending.append(item)
+    else:
+        still_pending = pdf_queue
+
+    prev_state["hang_doi_pdf_vn"] = still_pending
+
+    return {
+        "tong_da_doc": tong_da_doc,
+        "tong_da_giu": tong_da_giu,
+        "tong_pdf_tai": tong_pdf_tai,
+        "tran_pdf": max_pdf,
+        "bytes_pdf": bytes_pdf,
+        "con_cho_pdf": len(still_pending),
+        "theo_tap_chi": theo_tap_chi,
+        "bai": new_vn_records,
+    }
 
 
 def run_research(
@@ -497,8 +1083,13 @@ def run_research(
     tu_ngay_override: str = "",
     client: ResearchClient | None = None,
     page_size: int = 25,
+    tap_chi_vn_path: pathlib.Path | None = None,
+    chi_tap_chi_vn: bool = False,
+    vn_max_meta: int = DEFAULT_VN_MAX_META,
+    vn_first_backfill_meta: int = DEFAULT_VN_FIRST_BACKFILL_META,
+    vn_max_pdf: int = DEFAULT_VN_MAX_PDF,
 ) -> dict[str, Any]:
-    """Chạy 1 lượt đào nghiên cứu Europe PMC -> OpenAlex, lọc trùng DOI/PMID, lưu JSON + PDF OA."""
+    """Chạy 1 lượt đào nghiên cứu (Europe PMC + OpenAlex + tạp chí VN OAI-PMH)."""
     today_str = today or dt.date.today().isoformat()
     today_date = dt.date.fromisoformat(today_str)
 
@@ -521,7 +1112,7 @@ def run_research(
         tu_ngay = (today_date - dt.timedelta(days=DEFAULT_LOOKBACK_DAYS)).isoformat()
 
     questions = load_questions(cau_hoi_path)
-    known_dois, known_pmids = load_known_research(jsonl_path)
+    known_dois, known_pmids, known_urls = load_known_research(jsonl_path)
     if client is None:
         client = ResearchClient()
 
@@ -541,6 +1132,8 @@ def run_research(
         if art["doi"] and art["doi"] in known_dois:
             return True
         if art["pmid"] and art["pmid"] in known_pmids:
+            return True
+        if art.get("url_goc") and art["url_goc"] in known_urls:
             return True
         return False
 
@@ -567,75 +1160,75 @@ def run_research(
 
     # === 1. Europe PMC (lấy trước) ===
     epmc_stopped = False
-    for q in questions:
-        if len(session_articles) >= max_bai or epmc_stopped:
-            break
-        q_ma = q["ma"]
-        epmc_q = str(q.get("epmc_query") or "").strip()
-        if not epmc_q:
-            continue
-        try:
-            payload = client.search_epmc(epmc_q, tu_ngay, today_str, page_size=page_size)
-        except urllib.error.HTTPError as he:
-            if he.code in STOP_HTTP_CODES:
-                errors.append(f"Europe PMC trả HTTP {he.code} tại câu `{q_ma}` — dừng Europe PMC đêm nay.")
-                epmc_stopped = True
+    if not chi_tap_chi_vn:
+        for q in questions:
+            if len(session_articles) >= max_bai or epmc_stopped:
                 break
-            errors.append(f"Europe PMC lỗi HTTP {he.code} tại câu `{q_ma}`.")
-            continue
-        except Exception as exc:
-            errors.append(f"Europe PMC lỗi tại câu `{q_ma}`: {exc}")
-            continue
-
-        results = ((payload.get("resultList") or {}).get("result")) if isinstance(payload, dict) else []
-        if not isinstance(results, list):
-            continue
-        for item in results:
-            art = parse_epmc_article(item, q_ma)
-            if art is None:
+            q_ma = q["ma"]
+            epmc_q = str(q.get("epmc_query") or "").strip()
+            if not epmc_q:
                 continue
-            _register_article(art)
-            if len(session_articles) >= max_bai:
-                break
+            try:
+                payload = client.search_epmc(epmc_q, tu_ngay, today_str, page_size=page_size)
+            except urllib.error.HTTPError as he:
+                if he.code in STOP_HTTP_CODES:
+                    errors.append(f"Europe PMC trả HTTP {he.code} tại câu `{q_ma}` — dừng Europe PMC đêm nay.")
+                    epmc_stopped = True
+                    break
+                errors.append(f"Europe PMC lỗi HTTP {he.code} tại câu `{q_ma}`.")
+                continue
+            except Exception as exc:
+                errors.append(f"Europe PMC lỗi tại câu `{q_ma}`: {exc}")
+                continue
+
+            results = ((payload.get("resultList") or {}).get("result")) if isinstance(payload, dict) else []
+            if not isinstance(results, list):
+                continue
+            for item in results:
+                art = parse_epmc_article(item, q_ma)
+                if art is None:
+                    continue
+                _register_article(art)
+                if len(session_articles) >= max_bai:
+                    break
 
     # === 2. OpenAlex (nguồn thứ 2, lọc trùng chung theo DOI rồi đến PMID) ===
     oa_stopped = False
-    for q in questions:
-        if oa_stopped:
-            break
-        # Nếu đã đầy trần 50, chỉ dừng khi không cần bổ sung thêm bài mới; tuy nhiên
-        # để không gọi thừa API khi đã đạt trần chung, ta dừng luôn OpenAlex.
-        if len(session_articles) >= max_bai:
-            break
-        q_ma = q["ma"]
-        oa_search = str(q.get("openalex_search") or "").strip()
-        if not oa_search:
-            continue
-        try:
-            payload = client.search_openalex(oa_search, tu_ngay, today_str, per_page=page_size)
-        except urllib.error.HTTPError as he:
-            if he.code in STOP_HTTP_CODES:
-                errors.append(f"OpenAlex trả HTTP {he.code} tại câu `{q_ma}` — dừng OpenAlex đêm nay.")
-                oa_stopped = True
+    if not chi_tap_chi_vn:
+        for q in questions:
+            if oa_stopped:
                 break
-            errors.append(f"OpenAlex lỗi HTTP {he.code} tại câu `{q_ma}`.")
-            continue
-        except Exception as exc:
-            errors.append(f"OpenAlex lỗi tại câu `{q_ma}`: {exc}")
-            continue
-
-        results = payload.get("results") if isinstance(payload, dict) else []
-        if not isinstance(results, list):
-            continue
-        for item in results:
-            art = parse_openalex_work(item, q_ma)
-            if art is None:
-                continue
-            _register_article(art)
             if len(session_articles) >= max_bai:
                 break
+            q_ma = q["ma"]
+            oa_search = str(q.get("openalex_search") or "").strip()
+            if not oa_search:
+                continue
+            try:
+                payload = client.search_openalex(oa_search, tu_ngay, today_str, per_page=page_size)
+            except urllib.error.HTTPError as he:
+                if he.code in STOP_HTTP_CODES:
+                    errors.append(f"OpenAlex trả HTTP {he.code} tại câu `{q_ma}` — dừng OpenAlex đêm nay.")
+                    oa_stopped = True
+                    break
+                errors.append(f"OpenAlex lỗi HTTP {he.code} tại câu `{q_ma}`.")
+                continue
+            except Exception as exc:
+                errors.append(f"OpenAlex lỗi tại câu `{q_ma}`: {exc}")
+                continue
 
-    # === 3. Ghi tệp JSON + tải PDF OA nếu đúng giấy phép ===
+            results = payload.get("results") if isinstance(payload, dict) else []
+            if not isinstance(results, list):
+                continue
+            for item in results:
+                art = parse_openalex_work(item, q_ma)
+                if art is None:
+                    continue
+                _register_article(art)
+                if len(session_articles) >= max_bai:
+                    break
+
+    # === 3. Ghi tệp JSON quốc tế + tải PDF OA nếu đúng giấy phép ===
     pdf_count = 0
     pdf_bytes = 0
     rem_bytes = max(0, remaining_daily_bytes)
@@ -692,6 +1285,7 @@ def run_research(
                     "doi": art["doi"],
                     "pmid": art["pmid"],
                     "pmcid": art["pmcid"],
+                    "url_goc": art["url_goc"],
                     "tieu_de": art["tieu_de"],
                     "nam": art["nam"],
                     "ngay": art["ngay"],
@@ -703,13 +1297,42 @@ def run_research(
                     "ngay_ghi": today_str,
                 }
                 jf.write(json.dumps(idx_row, ensure_ascii=False) + "\n")
+                if art["doi"]:
+                    known_dois.add(art["doi"])
+                if art["pmid"]:
+                    known_pmids.add(art["pmid"])
+                if art["url_goc"]:
+                    known_urls.add(art["url_goc"])
+
+    # === 4. Nguồn thứ 3: Tạp chí VN qua cổng OAI-PMH ===
+    vn_summary: dict[str, Any] | None = None
+    tc_path = tap_chi_vn_path if tap_chi_vn_path is not None else pathlib.Path(__file__).with_name("tap_chi_vn.json")
+    if tc_path.exists():
+        vn_summary = run_vn_journals(
+            goc,
+            tc_path,
+            questions,
+            known_dois,
+            known_pmids,
+            known_urls,
+            prev_state,
+            today_str=today_str,
+            remaining_daily_bytes=rem_bytes,
+            max_meta_normal=vn_max_meta,
+            max_meta_first_backfill=vn_first_backfill_meta,
+            max_pdf=vn_max_pdf,
+            kho=kho,
+            client=client,
+            errors=errors,
+        )
+        pdf_bytes += vn_summary["bytes_pdf"]
 
     if not kho:
         goc.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(
-            json.dumps({"lan_chay_cuoi": today_str, "cap_nhat": dt.datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        if not chi_tap_chi_vn:
+            prev_state["lan_chay_cuoi"] = today_str
+        prev_state["cap_nhat"] = dt.datetime.now().isoformat(timespec="seconds")
+        state_path.write_text(json.dumps(prev_state, ensure_ascii=False, indent=2), encoding="utf-8")
 
     theo_nguon = {"europe_pmc": 0, "openalex": 0, "ca_hai": 0}
     theo_cau_hoi: dict[str, int] = {}
@@ -728,21 +1351,26 @@ def run_research(
         "tu_ngay": tu_ngay,
         "den_ngay": today_str,
         "tran_bai": max_bai,
+        "chi_tap_chi_vn": chi_tap_chi_vn,
         "so_bai_moi": len(session_articles),
         "so_pdf_tai": pdf_count,
         "bytes_pdf": pdf_bytes,
         "theo_nguon": theo_nguon,
         "theo_cau_hoi": theo_cau_hoi,
+        "tap_chi_vn": vn_summary,
         "loi": errors,
         "bai": session_articles,
     }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Đào nghiên cứu khoa học từ Europe PMC + OpenAlex (stdlib-only).")
+    p = argparse.ArgumentParser(description="Đào nghiên cứu khoa học từ Europe PMC + OpenAlex + tạp chí VN OAI-PMH (stdlib-only).")
     p.add_argument("--goc", default="", help="Thư mục dữ liệu bot (mặc định ./kho; --thu tạo thư mục tạm)")
     p.add_argument("--cau-hoi", default=str(pathlib.Path(__file__).with_name("cau_hoi_nghien_cuu.json")))
-    p.add_argument("--max-bai", type=int, default=DEFAULT_MAX_ARTICLES, help="Trần bài mới mỗi đêm (mặc định 50)")
+    p.add_argument("--tap-chi-vn", default=str(pathlib.Path(__file__).with_name("tap_chi_vn.json")))
+    p.add_argument("--max-bai", type=int, default=DEFAULT_MAX_ARTICLES, help="Trần bài quốc tế mỗi đêm (mặc định 50)")
+    p.add_argument("--vn-max-pdf", type=int, default=DEFAULT_VN_MAX_PDF, help="Trần PDF tạp chí VN mỗi đêm (mặc định 60)")
+    p.add_argument("--chi-tap-chi-vn", action="store_true", help="Chỉ chạy phần tạp chí VN OAI-PMH (bỏ qua Europe PMC/OpenAlex)")
     p.add_argument("--tu-ngay", default="", help="Ghi đè ngày bắt đầu lọc (YYYY-MM-DD)")
     p.add_argument("--thu", action="store_true", help="Chạy thử tối đa 5 bài vào thư mục tạm")
     p.add_argument("--kho", action="store_true", help="Chạy khô, không ghi đĩa")
@@ -760,7 +1388,21 @@ def main(argv: list[str] | None = None) -> int:
     else:
         goc = pathlib.Path(a.goc or "./kho")
     max_bai = min(a.max_bai, 5) if a.thu else a.max_bai
-    summary = run_research(goc, pathlib.Path(a.cau_hoi), max_bai=max_bai, kho=a.kho, tu_ngay_override=a.tu_ngay)
+    vn_max_meta = 5 if a.thu else DEFAULT_VN_MAX_META
+    vn_max_first = 5 if a.thu else DEFAULT_VN_FIRST_BACKFILL_META
+    vn_max_pdf = min(a.vn_max_pdf, 2) if a.thu else a.vn_max_pdf
+    summary = run_research(
+        goc,
+        pathlib.Path(a.cau_hoi),
+        max_bai=max_bai,
+        kho=a.kho,
+        tu_ngay_override=a.tu_ngay,
+        tap_chi_vn_path=pathlib.Path(a.tap_chi_vn),
+        chi_tap_chi_vn=a.chi_tap_chi_vn,
+        vn_max_meta=vn_max_meta,
+        vn_first_backfill_meta=vn_max_first,
+        vn_max_pdf=vn_max_pdf,
+    )
     print(f"=== NGHIEN CUU ({'KHO' if a.kho else ('THU' if a.thu else 'THAT')}) ===")
     print(f"Goc: {goc}")
     for line in format_research_report_section(summary):
