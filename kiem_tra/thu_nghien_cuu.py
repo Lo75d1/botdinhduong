@@ -400,6 +400,58 @@ class TestNghienCuu(unittest.TestCase):
         state = json.loads((goc / "trang_thai_nghien_cuu.json").read_text(encoding="utf-8"))
         self.assertTrue(all(str(x["ngay"]).startswith("2022") for x in state["hang_doi_pdf_vn"]))
 
+    def test_12_vn_anchor_rejects_5_false_positives_and_keeps_nutrition(self) -> None:
+        """Biên bản lần 2: cả 5 bài lọt lưới VMJ phải bị LOẠI; 2 bài dinh dưỡng thật phải được GIỮ."""
+        questions, tu_neo = nc.load_questions_and_anchors(REPO_ROOT / "cau_hoi_nghien_cuu.json")
+        self.assertTrue(len(tu_neo) >= 20)
+
+        false_positives = [
+            (
+                "16094",
+                "Đánh giá kết quả phẫu thuật thoát vị thành bụng bẩm sinh ở trẻ sơ sinh tại Bệnh viện Nhi Trung ương. "
+                "Abstract: Surgical intervention outcomes for congenital abdominal wall hernia in neonates in Vietnam medical center.",
+            ),
+            (
+                "16095",
+                "Kết quả phẫu thuật hàn xương cột sống thắt lưng ở bệnh nhân loãng xương. "
+                "Abstract: Clinical outcomes of lumbar spinal fusion surgery in osteoporosis patients at a medical hospital.",
+            ),
+            (
+                "16099",
+                "Ứng dụng công nghệ in 3D trong mổ đinh Gamma 3 điều trị gãy liên mấu chuyển xương đùi ở người cao tuổi bị loãng xương. "
+                "Abstract: 3D printing in Gamma 3 nailing for older elderly patients with osteoporosis.",
+            ),
+            (
+                "16100",
+                "Hiệu quả phác đồ điều trị diệt vi khuẩn Helicobacter pylori ở bệnh nhân viêm loét dạ dày tại Việt Nam. "
+                "Abstract: Efficacy of quadruple therapy for H. pylori disease eradication in Vietnam.",
+            ),
+            (
+                "16101",
+                "Đặc điểm hình ảnh cắt lớp vi tính ung thư thận và đối chiếu kết quả sinh thiết ở bệnh nhân cao tuổi. "
+                "Abstract: CT imaging of kidney oncology tumors in elderly patients undergoing biopsy.",
+            ),
+        ]
+        for art_id, text in false_positives:
+            matched = nc.match_vn_keywords(text, questions, tu_neo=tu_neo)
+            self.assertEqual(matched, [], f"Bài không phải dinh dưỡng ({art_id}) phải bị loại, nhưng lại khớp {matched}")
+
+        true_positives = [
+            (
+                "jfns_2022_2",
+                "Chronic energy deficiency and associated factors among women of reproductive age in rural Vietnam. "
+                "Abstract: A cross-sectional study assessing BMI and household food security.",
+            ),
+            (
+                "jfns_2022_6",
+                "Nutritional status of students aged 6 to 10 years in primary schools in Hanoi. "
+                "Abstract: Prevalence of overweight, obesity and stunting among school children.",
+            ),
+        ]
+        for art_id, text in true_positives:
+            matched = nc.match_vn_keywords(text, questions, tu_neo=tu_neo)
+            self.assertTrue(len(matched) > 0, f"Bài dinh dưỡng thật ({art_id}) phải được giữ")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

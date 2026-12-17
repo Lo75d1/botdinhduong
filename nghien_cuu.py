@@ -247,33 +247,63 @@ def parse_oai_list_records(xml_bytes: bytes) -> tuple[list[dict[str, Any]], str]
     return records, token
 
 
-def match_vn_keywords(text: str, questions: list[dict[str, Any]]) -> list[str]:
-    """Khớp từ khóa Việt/Anh trên chữ đã bỏ dấu từ cau_hoi_nghien_cuu.json."""
+DEFAULT_VN_ANCHORS: tuple[str, ...] = (
+    "dinh duong", "an uong", "che do an", "khau phan", "thuc pham", "bua an",
+    "sua me", "an dam", "an bo sung", "vi chat", "vitamin", "thieu mau",
+    "thap coi", "gay com", "thua can", "beo phi", "tiet che", "nuoi an",
+    "suy dinh duong", "nutrition", "nutritional", "diet", "dietary", "food",
+    "meal", "feeding", "breastfeeding", "micronutrient", "anemia", "anaemia",
+    "stunting", "wasting", "obesity", "overweight", "malnutrition",
+    "chronic energy deficiency",
+)
+
+
+# Từ tiếng Anh ngắn dễ trùng từ tiếng Việt sau khi bỏ dấu (vd: "diệt" -> "diet")
+# nên phải khớp trên văn bản giữ nguyên dấu (chữ thường).
+KEEP_ACCENT_KEYWORDS: set[str] = {"diet"}
+
+
+def _word_match(norm_text: str, kw: str, raw_lower: str = "") -> bool:
+    nkw = bo_dau(kw)
+    if not nkw:
+        return False
+    target = raw_lower if (raw_lower and nkw in KEEP_ACCENT_KEYWORDS) else norm_text
+    return bool(re.search(rf"(?<![a-z0-9\u00c0-\u1ef9]){re.escape(nkw)}(?![a-z0-9\u00c0-\u1ef9])", target))
+
+
+def match_vn_keywords(
+    text: str,
+    questions: list[dict[str, Any]],
+    tu_neo: list[str] | tuple[str, ...] | None = None,
+    title_text: str | None = None,
+) -> list[str]:
+    """Khớp từ khóa Việt/Anh viết tay trên chữ đã bỏ dấu; BẮT BUỘC có ít nhất 1 từ neo dinh dưỡng.
+    Nếu truyền `title_text`, từ neo dinh dưỡng phải xuất hiện trong tiêu đề để tránh bài đa khoa
+    chỉ nhắc thoáng qua 1 từ (như 'thiếu máu' hay 'dinh dưỡng') trong tóm tắt."""
+    raw_lower = (text or "").lower()
     norm = bo_dau(text)
     if not norm:
         return []
+
+    anchor_raw = (title_text if title_text is not None else text) or ""
+    anchor_raw_lower = anchor_raw.lower()
+    anchor_norm = bo_dau(anchor_raw)
+    anchors = tu_neo if tu_neo is not None else DEFAULT_VN_ANCHORS
+    if not any(_word_match(anchor_norm, a, anchor_raw_lower) for a in anchors):
+        return []
+
     matched: list[str] = []
     for q in questions:
         q_ma = q.get("ma")
         if not q_ma:
             continue
-        kws = list(q.get("tu_khoa_vn") or [])
-        # Bổ sung từ khóa tiếng Anh chính từ openalex_search (từ >= 5 ký tự)
-        oa_s = str(q.get("openalex_search") or "")
-        for w in re.findall(r"[a-zA-Z][a-zA-Z0-9-]{4,}", oa_s):
-            lw = w.lower()
-            if lw not in ("vietnam", "southeast", "adult", "health", "study", "women", "child"):
-                kws.append(lw)
-        hit = False
-        for kw in kws:
-            nkw = bo_dau(kw)
-            if not nkw:
-                continue
-            if re.search(rf"(?<![a-z0-9]){re.escape(nkw)}(?![a-z0-9])", norm):
-                hit = True
-                break
-        if hit:
+        kws = list(q.get("tu_khoa_vn") or []) + list(q.get("tu_khoa_en") or [])
+        if any(_word_match(norm, kw, raw_lower) for kw in kws):
             matched.append(q_ma)
+
+    # Đã có từ neo dinh dưỡng nhưng chưa khớp nhãn câu cụ thể -> vẫn giữ dưới nhãn chung
+    if not matched:
+        matched.append("dinh_duong_chung")
     return matched
 
 
@@ -783,11 +813,20 @@ def load_vn_journals(path: pathlib.Path) -> list[dict[str, Any]]:
     return [j for j in raw if isinstance(j, dict) and j.get("ma") and j.get("cong")]
 
 
-def load_questions(path: pathlib.Path) -> list[dict[str, Any]]:
+def load_questions_and_anchors(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[str]]:
     raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, list):
-        raise ValueError("cau_hoi_nghien_cuu.json phải là mảng JSON")
-    return [q for q in raw if isinstance(q, dict) and q.get("ma")]
+    if isinstance(raw, dict):
+        qs = [q for q in (raw.get("cau_hoi") or []) if isinstance(q, dict) and q.get("ma")]
+        anchors = [str(x).strip() for x in (raw.get("tu_neo") or []) if str(x).strip()]
+        return qs, (anchors or list(DEFAULT_VN_ANCHORS))
+    if isinstance(raw, list):
+        return [q for q in raw if isinstance(q, dict) and q.get("ma")], list(DEFAULT_VN_ANCHORS)
+    raise ValueError("cau_hoi_nghien_cuu.json phải là đối tượng {tu_neo, cau_hoi} hoặc mảng JSON")
+
+
+def load_questions(path: pathlib.Path) -> list[dict[str, Any]]:
+    qs, _ = load_questions_and_anchors(path)
+    return qs
 
 
 def format_research_report_section(summary: dict[str, Any]) -> list[str]:
@@ -831,6 +870,7 @@ def run_vn_journals(
     goc: pathlib.Path,
     tap_chi_path: pathlib.Path,
     questions: list[dict[str, Any]],
+    tu_neo: list[str],
     known_dois: set[str],
     known_pmids: set[str],
     known_urls: set[str],
@@ -917,12 +957,24 @@ def run_vn_journals(
                 if (doi and doi in known_dois) or (url_goc and url_goc in known_urls):
                     continue
 
+                title_joined = f"{rec['tieu_de']} {' '.join(rec['tieu_de_khac'])}".strip()
+                full_joined = f"{title_joined} {rec['tom_tat']}".strip()
                 if lay_het:
-                    cau_hoi = match_vn_keywords(f"{rec['tieu_de']} {' '.join(rec['tieu_de_khac'])} {rec['tom_tat']}", questions)
+                    cau_hoi = match_vn_keywords(
+                        full_joined,
+                        questions,
+                        tu_neo=tu_neo,
+                        title_text=title_joined,
+                    )
                     if not cau_hoi:
                         cau_hoi = ["tap_chi_vn_lay_het"]
                 else:
-                    cau_hoi = match_vn_keywords(f"{rec['tieu_de']} {' '.join(rec['tieu_de_khac'])} {rec['tom_tat']}", questions)
+                    cau_hoi = match_vn_keywords(
+                        full_joined,
+                        questions,
+                        tu_neo=tu_neo,
+                        title_text=title_joined,
+                    )
                     if not cau_hoi:
                         continue
 
@@ -1111,7 +1163,7 @@ def run_research(
     else:
         tu_ngay = (today_date - dt.timedelta(days=DEFAULT_LOOKBACK_DAYS)).isoformat()
 
-    questions = load_questions(cau_hoi_path)
+    questions, tu_neo = load_questions_and_anchors(cau_hoi_path)
     known_dois, known_pmids, known_urls = load_known_research(jsonl_path)
     if client is None:
         client = ResearchClient()
@@ -1312,6 +1364,7 @@ def run_research(
             goc,
             tc_path,
             questions,
+            tu_neo,
             known_dois,
             known_pmids,
             known_urls,
