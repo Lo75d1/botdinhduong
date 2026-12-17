@@ -452,6 +452,49 @@ class TestNghienCuu(unittest.TestCase):
             matched = nc.match_vn_keywords(text, questions, tu_neo=tu_neo)
             self.assertTrue(len(matched) > 0, f"Bài dinh dưỡng thật ({art_id}) phải được giữ")
 
+    def test_13_international_anchor_rejects_offtopic_openalex(self) -> None:
+        """Biên bản GD2 lần 1: áp từ neo (tiêu đề hoặc tóm tắt) cho OpenAlex và Europe PMC; bài ngoài ngành bị loại."""
+        oa_payload = {
+            "results": [
+                {
+                    "id": "https://openalex.org/W_REL_1",
+                    "doi": "https://doi.org/10.3390/rel17121458",
+                    "display_name": "The Role of Catholic Missions in Providing for Human Needs Based on the Example of the Activities of the Dehonians from Poland",
+                    "publication_year": 2026,
+                    "publication_date": "2026-12-12",
+                    "type": "article",
+                    "primary_location": {"source": {"display_name": "Religions"}},
+                    "open_access": {"is_oa": True},
+                    "abstract_inverted_index": {
+                        "The": [0], "aim": [1], "of": [2], "this": [3], "article": [4], "was": [5],
+                        "to": [6], "assess": [7], "missionary": [8], "activities": [9], "in": [10], "Poland.": [11],
+                    },
+                },
+                {
+                    "id": "https://openalex.org/W_NUTR_1",
+                    "doi": "https://doi.org/10.12688/f1000research.195893.1",
+                    "display_name": "Child Stunting Prevention in Southeast Asia's First 1,000 Days",
+                    "publication_year": 2026,
+                    "publication_date": "2026-12-14",
+                    "type": "review",
+                    "open_access": {"is_oa": False},
+                    "abstract_inverted_index": {"Iron": [0], "supplementation": [1], "and": [2], "nutrition": [3], "care.": [4]},
+                },
+            ]
+        }
+        goc = self.tmp / "run_intl_neo"
+        client = FakeResearchClient(epmc_payload={"resultList": {"result": []}}, oa_payload=oa_payload)
+        summary = nc.run_research(
+            goc,
+            REPO_ROOT / "cau_hoi_nghien_cuu.json",
+            today="2026-12-17",
+            client=client,
+            tap_chi_vn_path=self.tmp / "khong_co.json",
+        )
+        dois = [a["doi"] for a in summary["bai"]]
+        self.assertNotIn("10.3390/rel17121458", dois, "Bài Religions ngoài ngành phải bị loại")
+        self.assertIn("10.12688/f1000research.195893.1", dois, "Bài dinh dưỡng thật phải được giữ")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

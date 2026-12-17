@@ -254,7 +254,8 @@ DEFAULT_VN_ANCHORS: tuple[str, ...] = (
     "suy dinh duong", "nutrition", "nutritional", "diet", "dietary", "food",
     "meal", "feeding", "breastfeeding", "micronutrient", "anemia", "anaemia",
     "stunting", "wasting", "obesity", "overweight", "malnutrition",
-    "chronic energy deficiency",
+    "chronic energy deficiency", "sodium intake", "salt intake",
+    "iron supplementation", "iron deficiency", "zinc deficiency", "folic acid",
 )
 
 
@@ -269,6 +270,19 @@ def _word_match(norm_text: str, kw: str, raw_lower: str = "") -> bool:
         return False
     target = raw_lower if (raw_lower and nkw in KEEP_ACCENT_KEYWORDS) else norm_text
     return bool(re.search(rf"(?<![a-z0-9\u00c0-\u1ef9]){re.escape(nkw)}(?![a-z0-9\u00c0-\u1ef9])", target))
+
+
+def co_tu_neo_dinh_duong(
+    text: str,
+    tu_neo: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Kiểm tra có ít nhất 1 từ neo dinh dưỡng trong chuỗi (tiêu đề hoặc tóm tắt)."""
+    raw_lower = (text or "").lower()
+    norm = bo_dau(text)
+    if not norm:
+        return False
+    anchors = tu_neo if tu_neo is not None else DEFAULT_VN_ANCHORS
+    return any(_word_match(norm, a, raw_lower) for a in anchors)
 
 
 def match_vn_keywords(
@@ -1240,6 +1254,8 @@ def run_research(
                 art = parse_epmc_article(item, q_ma)
                 if art is None:
                     continue
+                if not co_tu_neo_dinh_duong(f"{art['tieu_de']} {art['tom_tat']}", tu_neo):
+                    continue
                 _register_article(art)
                 if len(session_articles) >= max_bai:
                     break
@@ -1275,6 +1291,8 @@ def run_research(
             for item in results:
                 art = parse_openalex_work(item, q_ma)
                 if art is None:
+                    continue
+                if not co_tu_neo_dinh_duong(f"{art['tieu_de']} {art['tom_tat']}", tu_neo):
                     continue
                 _register_article(art)
                 if len(session_articles) >= max_bai:
