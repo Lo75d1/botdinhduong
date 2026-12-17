@@ -1,0 +1,83 @@
+name: Đào + OCR tài liệu (đêm)
+
+on:
+  schedule:
+    - cron: "15 17 * * *"   # 00:15 giờ Việt Nam
+  workflow_dispatch:
+    inputs:
+      so_nguon_toi_da:
+        description: "Số nguồn (0 = tất cả; chạy thử để 5)"
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dao-dem
+  cancel-in-progress: false
+
+jobs:
+  dao:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      TZ: Asia/Ho_Chi_Minh
+      TESSERACT: tesseract
+      TESSDATA_DIR: ${{ github.workspace }}/tessdata
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cài Tesseract, rclone, PyMuPDF
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr rclone > /dev/null
+          pip install -q "pymupdf>=1.24,<3"
+
+      - name: Bộ nhớ đệm gói chữ tessdata_best
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: tessdata
+          key: tessdata-best-vie-eng-v1
+
+      - name: Tải gói chữ tiếng Việt + Anh (lần đầu)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p tessdata
+          for l in vie eng; do
+            curl -sSfL -o "tessdata/$l.traineddata" "https://github.com/tesseract-ocr/tessdata_best/raw/main/$l.traineddata"
+          done
+
+      - name: Chép font và cấu hình xuất PDF của Tesseract
+        run: |
+          src=$(dirname "$(find /usr/share/tesseract-ocr -name pdf.ttf | head -1)")
+          cp "$src/pdf.ttf" tessdata/
+          cp -r "$src/configs" tessdata/
+
+      - name: Kiểm tra (không gọi mạng)
+        run: |
+          python kiem_tra/thu_bot_dao.py
+          python kiem_tra/thu_ocr.py
+
+      - name: Ghi cấu hình rclone từ Secret
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          test -n "$RCLONE_CONF" || { echo "Chưa có Secret RCLONE_CONF"; exit 1; }
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Đào + OCR + đẩy Drive
+        env:
+          SO_NGUON_TOI_DA: ${{ github.event.inputs.so_nguon_toi_da || '0' }}
+          PY: python
+        run: bash chay_dem.sh
+
+      - name: Xóa cấu hình rclone
+        if: always()
+        run: rm -f ~/.config/rclone/rclone.conf

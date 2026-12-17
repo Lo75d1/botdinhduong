@@ -1,0 +1,6 @@
+kho/
+tessdata/
+*.tar.gz
+__pycache__/
+.env
+rclone.conf
