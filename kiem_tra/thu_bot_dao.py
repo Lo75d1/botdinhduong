@@ -277,6 +277,52 @@ class TestBotDaoTaiLieu(unittest.TestCase):
         self.assertIn("| s_ssl | VN | lỗi SSL | 0 |", out)
         self.assertIn("| s_rob | VN | robots cấm | 0 |", out)
 
+    def test_loose_file_catalog_and_ocr_metadata_update(self) -> None:
+        """Đẩy tệp rời: mục lục có duong_drive dạng tai_lieu/<ngày>/<nguồn>/ và cập nhật so_trang, co_chu sau OCR."""
+        page_url = "https://gov.example/vb"
+        pdf1 = "https://gov.example/a.pdf"
+        pdf2 = "https://gov.example/b.pdf"
+        self._write_sources([
+            {"ma": "vn_mch", "ten": "MCH", "nuoc": "VN", "mo_duoc": True, "chan_bot": False, "cap": "A", "uu_tien": 1, "url_van_ban": page_url}
+        ])
+        goc = self.tmp / "run_loose"
+        client = FakeClient(
+            pages={page_url: b'<a href="/a.pdf">Tai lieu A</a><a href="/b.pdf">Tai lieu B</a>'},
+            files={pdf1: b"%PDF-1.7 doc A", pdf2: b"%PDF-1.7 doc B"},
+        )
+        args = bot.parse_args(["--so-nguon", str(self.so_nguon), "--muc-luc-goc", str(self.muc_luc_goc), "--goc", str(goc), "--delay", "0"])
+        self.assertEqual(bot.run_bot(args, client=client), 0)
+
+        today = dt.date.today().isoformat()
+        ml_path = goc / "muc_luc_server.jsonl"
+        rows = [json.loads(x) for x in ml_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[0]["duong_drive"].startswith(f"tai_lieu/{today}/vn_mch/"))
+
+        # Giả lập kết quả OCR: tệp 1 trích chữ sẵn (6 trang), tệp 2 OCR (12 trang)
+        p1_abs = str(goc / rows[0]["tep"])
+        p2_abs = str(goc / rows[1]["tep"])
+        ocr_json = goc / "ocr_kq.json"
+        ocr_json.write_text(
+            json.dumps({
+                "trich_chu": [p1_abs],
+                "ocr": [{"tep": p2_abs, "trang": 12, "giay": 5.0}],
+                "chua_ocr": [],
+                "loi": [],
+                "so_trang_ocr": 12,
+                "so_trang": {p1_abs: 6, p2_abs: 12},
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        updated = bot.cap_nhat_muc_luc_sau_ocr(ml_path, ocr_json, goc)
+        self.assertGreaterEqual(updated, 4)
+
+        rows_after = [json.loads(x) for x in ml_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertEqual(rows_after[0]["so_trang"], 6)
+        self.assertIs(rows_after[0]["co_chu"], True)
+        self.assertEqual(rows_after[1]["so_trang"], 12)
+        self.assertEqual(rows_after[1]["co_chu"], "ocr")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

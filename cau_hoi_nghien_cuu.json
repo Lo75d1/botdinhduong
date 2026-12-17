@@ -1,0 +1,114 @@
+[
+  {
+    "ma": "vn_dinh_duong_chung",
+    "ten": "Dinh dưỡng và sức khỏe cộng đồng tại Việt Nam / Đông Nam Á",
+    "doi_tuong": "chung",
+    "van_de": "suy_dinh_duong",
+    "epmc_query": "(TITLE_ABS:(\"Vietnam\" OR \"Vietnamese\" OR \"Southeast Asia\") AND TITLE_ABS:(nutrition OR dietary OR malnutrition OR micronutrient))",
+    "openalex_search": "Vietnam Southeast Asia nutrition dietary malnutrition"
+  },
+  {
+    "ma": "vn_tre_em_vi_chat",
+    "ten": "Suy dinh dưỡng, thấp còi và thiếu vi chất ở trẻ em Việt Nam / Đông Nam Á",
+    "doi_tuong": "tre_0_5",
+    "van_de": "thieu_vi_chat",
+    "epmc_query": "(TITLE_ABS:(\"Vietnam\" OR \"Vietnamese\" OR \"Southeast Asia\") AND TITLE_ABS:(stunting OR wasting OR anemia OR \"vitamin A\" OR zinc OR iron) AND TITLE_ABS:(child OR infant OR preschool))",
+    "openalex_search": "Vietnam Southeast Asia child stunting anemia micronutrient"
+  },
+  {
+    "ma": "phu_nu_mang_thai",
+    "ten": "Dinh dưỡng phụ nữ có thai, đái tháo đường thai kỳ và thiếu máu",
+    "doi_tuong": "phu_nu_co_thai",
+    "van_de": "thieu_vi_chat",
+    "epmc_query": "(TITLE_ABS:(\"maternal nutrition\" OR \"pregnancy diet\" OR \"gestational diabetes\" OR \"prenatal iron\" OR \"folic acid\") AND TITLE_ABS:(pregnancy OR pregnant))",
+    "openalex_search": "maternal nutrition pregnancy diet gestational diabetes anemia"
+  },
+  {
+    "ma": "cho_con_bu_sua_me",
+    "ten": "Nuôi con bằng sữa mẹ và dinh dưỡng bà mẹ cho con bú",
+    "doi_tuong": "ba_me_cho_con_bu",
+    "van_de": "suy_dinh_duong",
+    "epmc_query": "(TITLE_ABS:(\"breastfeeding\" OR \"lactating women\" OR \"human milk\" OR \"lactation nutrition\") AND TITLE_ABS:(nutrition OR micronutrient OR diet))",
+    "openalex_search": "breastfeeding lactation maternal nutrition human milk"
+  },
+  {
+    "ma": "tre_0_5_an_dam",
+    "ten": "Ăn dặm và dinh dưỡng trẻ 0–5 tuổi",
+    "doi_tuong": "tre_0_5",
+    "van_de": "suy_dinh_duong",
+    "epmc_query": "(TITLE_ABS:(\"complementary feeding\" OR \"infant feeding\" OR \"toddler diet\" OR \"early childhood nutrition\") AND TITLE_ABS:(growth OR nutrition OR dietary))",
+    "openalex_search": "complementary feeding infant toddler nutrition growth"
+  },
+  {
+    "ma": "tre_0_5_suy_dinh_duong",
+    "ten": "Suy dinh dưỡng và bổ sung vi chất (sắt, kẽm, vitamin D/A) ở trẻ nhỏ",
+    "doi_tuong": "tre_0_5",
+    "van_de": "suy_dinh_duong",
+    "epmc_query": "(TITLE_ABS:(\"childhood malnutrition\" OR \"acute malnutrition\" OR \"stunting\" OR \"micronutrient supplementation\") AND TITLE_ABS:(\"under-five\" OR preschool OR infant))",
+    "openalex_search": "childhood malnutrition stunting micronutrient supplementation infant"
+  },
+  {
+    "ma": "hoc_duong_beo_phi",
+    "ten": "Thừa cân, béo phì và chế độ ăn trẻ học đường 6–18 tuổi",
+    "doi_tuong": "hoc_duong_6_18",
+    "van_de": "beo_phi",
+    "epmc_query": "(TITLE_ABS:(\"childhood obesity\" OR \"adolescent obesity\" OR \"school-age overweight\") AND TITLE_ABS:(diet OR nutrition OR \"sugar-sweetened\" OR intervention))",
+    "openalex_search": "childhood adolescent obesity school-age diet nutrition"
+  },
+  {
+    "ma": "bep_an_truong_hoc",
+    "ten": "Bữa ăn học đường và bếp ăn bán trú trường học",
+    "doi_tuong": "hoc_duong_6_18",
+    "van_de": "bep_an_tap_the",
+    "epmc_query": "(TITLE_ABS:(\"school meal\" OR \"school lunch\" OR \"school feeding\" OR \"school canteen\") AND TITLE_ABS:(nutrition OR dietary OR \"food safety\"))",
+    "openalex_search": "school meal lunch feeding canteen nutrition"
+  },
+  {
+    "ma": "nguoi_cao_tuoi_thieu_co",
+    "ten": "Dinh dưỡng người cao tuổi, thiểu cơ và loãng xương",
+    "doi_tuong": "nguoi_cao_tuoi",
+    "van_de": "suy_dinh_duong",
+    "epmc_query": "(TITLE_ABS:(sarcopenia OR \"older adults\" OR elderly) AND TITLE_ABS:(\"protein intake\" OR malnutrition OR \"vitamin D\" OR osteoporosis) AND TITLE_ABS:(nutrition OR diet))",
+    "openalex_search": "older adults elderly sarcopenia protein malnutrition nutrition"
+  },
+  {
+    "ma": "benh_man_tinh_tim_mach_dtd",
+    "ten": "Dinh dưỡng điều trị đái tháo đường type 2, tăng huyết áp và tim mạch",
+    "doi_tuong": "nguoi_benh",
+    "van_de": "benh_man_tinh",
+    "epmc_query": "(TITLE_ABS:(\"type 2 diabetes\" OR hypertension OR dyslipidemia OR \"cardiovascular disease\") AND TITLE_ABS:(\"dietary intervention\" OR \"medical nutrition therapy\" OR \"sodium reduction\" OR \"glycemic index\"))",
+    "openalex_search": "type 2 diabetes hypertension dietary intervention medical nutrition therapy"
+  },
+  {
+    "ma": "benh_lam_sang_ung_thu_than",
+    "ten": "Dinh dưỡng lâm sàng cho người bệnh ung thư và bệnh thận mạn",
+    "doi_tuong": "nguoi_benh",
+    "van_de": "benh_man_tinh",
+    "epmc_query": "(TITLE_ABS:(\"cancer cachexia\" OR \"oncology nutrition\" OR \"chronic kidney disease\" OR \"enteral nutrition\") AND TITLE_ABS:(\"nutritional support\" OR \"dietary protein\" OR malnutrition))",
+    "openalex_search": "oncology nutrition chronic kidney disease enteral nutritional support"
+  },
+  {
+    "ma": "thieu_vi_chat_nguoi_lon",
+    "ten": "Thiếu vi chất (vitamin D, sắt, i-ốt, canxi) ở người trưởng thành",
+    "doi_tuong": "nguoi_truong_thanh",
+    "van_de": "thieu_vi_chat",
+    "epmc_query": "(TITLE_ABS:(\"vitamin D deficiency\" OR \"iron deficiency anemia\" OR \"iodine deficiency\" OR \"calcium intake\") AND TITLE_ABS:(adult OR population) AND TITLE_ABS:(nutrition OR dietary))",
+    "openalex_search": "adult vitamin D iron iodine deficiency nutrition"
+  },
+  {
+    "ma": "an_toan_thuc_pham_upf",
+    "ten": "An toàn thực phẩm, phụ gia và thực phẩm siêu chế biến",
+    "doi_tuong": "chung",
+    "van_de": "an_toan_thuc_pham",
+    "epmc_query": "(TITLE_ABS:(\"food safety\" OR \"foodborne illness\" OR \"food additives\" OR \"ultra-processed food\") AND TITLE_ABS:(health OR risk OR dietary OR outbreak))",
+    "openalex_search": "food safety foodborne additives ultra-processed food health risk"
+  },
+  {
+    "ma": "bep_an_tap_the_cong_nhan",
+    "ten": "Bếp ăn tập thể, suất ăn công nghiệp và dinh dưỡng người lao động",
+    "doi_tuong": "nguoi_truong_thanh",
+    "van_de": "bep_an_tap_the",
+    "epmc_query": "(TITLE_ABS:(\"workplace canteen\" OR \"institutional catering\" OR \"mass catering\" OR \"factory workers\") AND TITLE_ABS:(nutrition OR \"food safety\" OR meal OR hygiene))",
+    "openalex_search": "workplace canteen institutional mass catering nutrition food safety"
+  }
+]

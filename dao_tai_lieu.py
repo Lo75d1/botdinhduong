@@ -468,6 +468,82 @@ def extract_candidates(source_url: str, final_url: str, raw_bytes: bytes, max_pe
     return found
 
 
+def cap_nhat_muc_luc_sau_ocr(
+    muc_luc_path: pathlib.Path,
+    ocr_json_path: pathlib.Path,
+    goc: pathlib.Path,
+) -> int:
+    """Cập nhật so_trang, co_chu (true/false/'ocr') và duong_drive cho mục lục sau bước OCR."""
+    if not muc_luc_path.exists() or not ocr_json_path.exists():
+        return 0
+    kj = json.loads(ocr_json_path.read_text(encoding="utf-8"))
+    so_trang_map: dict[str, int] = {}
+    co_chu_map: dict[str, bool | str] = {}
+
+    def _norm_key(p: str) -> str:
+        try:
+            return pathlib.Path(p).resolve().relative_to(goc.resolve()).as_posix()
+        except Exception:
+            return pathlib.Path(p).as_posix()
+
+    for raw_p, n in (kj.get("so_trang") or {}).items():
+        if isinstance(n, int):
+            so_trang_map[_norm_key(raw_p)] = n
+            so_trang_map[pathlib.Path(raw_p).name] = n
+
+    for raw_p in kj.get("trich_chu") or []:
+        co_chu_map[_norm_key(raw_p)] = True
+        co_chu_map[pathlib.Path(raw_p).name] = True
+    for item in kj.get("ocr") or []:
+        if isinstance(item, dict) and item.get("tep"):
+            k = _norm_key(item["tep"])
+            co_chu_map[k] = "ocr"
+            co_chu_map[pathlib.Path(item["tep"]).name] = "ocr"
+            if isinstance(item.get("trang"), int):
+                so_trang_map[k] = item["trang"]
+                so_trang_map[pathlib.Path(item["tep"]).name] = item["trang"]
+    for raw_p in kj.get("chua_ocr") or []:
+        co_chu_map[_norm_key(raw_p)] = False
+        co_chu_map[pathlib.Path(raw_p).name] = False
+
+    updated = 0
+    out_lines: list[str] = []
+    for line in muc_luc_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            out_lines.append(line)
+            continue
+
+        tep = str(obj.get("tep") or "").replace("\\", "/")
+        if tep.startswith("cho_day/") and not obj.get("duong_drive"):
+            obj["duong_drive"] = "tai_lieu/" + tep[len("cho_day/"):]
+            updated += 1
+
+        fname = pathlib.Path(tep).name if tep else ""
+        if tep in so_trang_map:
+            obj["so_trang"] = so_trang_map[tep]
+            updated += 1
+        elif fname and fname in so_trang_map and obj.get("so_trang") is None:
+            obj["so_trang"] = so_trang_map[fname]
+            updated += 1
+
+        if tep in co_chu_map:
+            obj["co_chu"] = co_chu_map[tep]
+            updated += 1
+        elif fname and fname in co_chu_map and "co_chu" not in obj:
+            obj["co_chu"] = co_chu_map[fname]
+            updated += 1
+
+        out_lines.append(json.dumps(obj, ensure_ascii=False))
+
+    muc_luc_path.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+    return updated
+
+
 def write_daily_report(
     bao_cao_dir: pathlib.Path,
     today: str,
@@ -483,6 +559,7 @@ def write_daily_report(
     ram_mb: float,
     warnings_list: list[str],
     errors_list: list[tuple[str, str]],
+    research_summary: dict | None = None,
 ) -> pathlib.Path:
     bao_cao_dir.mkdir(parents=True, exist_ok=True)
     cho_day = goc / "cho_day"
@@ -518,6 +595,10 @@ def write_daily_report(
             lines.append(f"- `{ma}`: {err}")
     else:
         lines.append("- *(Không có lỗi)*")
+    if research_summary is not None:
+        import nghien_cuu as nc_mod
+        lines.append("")
+        lines.extend(nc_mod.format_research_report_section(research_summary))
     out_p = bao_cao_dir / f"{today}.md"
     out_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_p
@@ -780,6 +861,9 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
                     "muc_khuyen_cao_goc": "",
                     "can_nguoi_xem": True,
                     "tep": f"cho_day/{today}/{ma}/{dest.name}",
+                    "duong_drive": f"tai_lieu/{today}/{ma}/{dest.name}",
+                    "so_trang": None,
+                    "co_chu": False,
                     "kich_thuoc": size_b,
                     "sha256": fhash,
                     "ghi_chu": "Bot server tự động phát hiện trang đổi & tải mới; cần người xem kiểm tra số hiệu/hiệu lực.",
@@ -787,6 +871,28 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
                 with open(muc_luc_path, "a", encoding="utf-8") as mf:
                     mf.write(json.dumps(entry, ensure_ascii=False) + "\n")
                 new_docs.append(entry)
+
+    research_summary: dict | None = None
+    if getattr(args, "nghien_cuu", False):
+        import nghien_cuu as nc_mod
+        cau_hoi_p = pathlib.Path(getattr(args, "cau_hoi", "") or pathlib.Path(__file__).with_name("cau_hoi_nghien_cuu.json"))
+        max_bai = getattr(args, "max_bai", nc_mod.DEFAULT_MAX_ARTICLES)
+        if args.thu:
+            max_bai = min(max_bai, 5)
+        rem_daily = max(0, MAX_DAILY_BYTES - downloaded_today)
+        if cau_hoi_p.exists():
+            research_summary = nc_mod.run_research(
+                goc,
+                cau_hoi_p,
+                max_bai=max_bai,
+                remaining_daily_bytes=rem_daily,
+                kho=args.kho,
+                today=today,
+            )
+            downloaded_session += research_summary.get("bytes_pdf", 0)
+            downloaded_today += research_summary.get("bytes_pdf", 0)
+        else:
+            warnings_list.append(f"Thiếu tệp câu hỏi nghiên cứu: `{cau_hoi_p}`")
 
     elapsed = time.monotonic() - t0
     ram_mb = peak_rss_mb()
@@ -796,7 +902,8 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
         write_daily_report(
             bao_cao_dir, today, mode, goc, len(eligible), scanned_sources,
             new_docs, downloaded_session, downloaded_today, skipped_known_urls,
-            elapsed, ram_mb, warnings_list, errors_list
+            elapsed, ram_mb, warnings_list, errors_list,
+            research_summary=research_summary,
         )
 
     try:
@@ -832,6 +939,11 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
     print(f"Loi: {len(errors_list)} | Canh bao: {len(warnings_list)}")
     for ma, err in errors_list:
         print(f"  [LOI] {ma}: {err}")
+    if research_summary is not None:
+        import nghien_cuu as nc_mod
+        print("")
+        for line in nc_mod.format_research_report_section(research_summary):
+            print(line)
     print(f"Thoi gian: {elapsed:.1f}s | RAM dinh: {ram_mb:.1f} MB")
     return 0
 
@@ -853,6 +965,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ep-quet", action="store_true", help="Vẫn trích link kể cả khi hash trang chưa đổi")
     p.add_argument("--nuoc", default="", help="Chỉ đào các nước này (vd: VN hoặc VN,INTL; trống = mọi nước)")
     p.add_argument("--bo-nuoc", default="", help="Bỏ qua các nước này (vd: VN; trống = không bỏ)")
+    p.add_argument("--nghien-cuu", action="store_true", help="Chạy kèm mô-đun đào nghiên cứu (Europe PMC + OpenAlex)")
+    p.add_argument("--cau-hoi", default="", help="Đường dẫn cau_hoi_nghien_cuu.json")
+    p.add_argument("--max-bai", type=int, default=50, help="Trần bài nghiên cứu mỗi đêm (mặc định 50; --thu tối đa 5)")
     return p.parse_args(argv)
 
 

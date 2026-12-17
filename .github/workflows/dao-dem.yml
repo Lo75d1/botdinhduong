@@ -18,6 +18,10 @@ on:
         description: "Chỉ liệt kê bảng nguồn (--kho), bỏ qua OCR và đẩy Drive"
         type: boolean
         default: false
+      nghien_cuu:
+        description: "Chạy kèm mô-đun nghiên cứu (Europe PMC + OpenAlex)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -71,6 +75,7 @@ jobs:
       - name: Kiểm tra (không gọi mạng)
         run: |
           python kiem_tra/thu_bot_dao.py
+          python kiem_tra/thu_nghien_cuu.py
           python kiem_tra/thu_ocr.py
 
       - name: Ghi cấu hình rclone từ Secret
@@ -88,6 +93,7 @@ jobs:
           NUOC: ${{ github.event.inputs.nuoc || '' }}
           BO_NUOC: ${{ github.event.inputs.bo_nuoc || '' }}
           CHI_LIET_KE: ${{ github.event.inputs.chi_liet_ke || '0' }}
+          NGHIEN_CUU: ${{ github.event.inputs.nghien_cuu != 'false' && '1' || '0' }}
           PY: python
         run: bash chay_dem.sh
 

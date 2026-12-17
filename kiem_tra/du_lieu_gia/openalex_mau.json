@@ -1,0 +1,88 @@
+{
+  "meta": {"count": 4},
+  "results": [
+    {
+      "id": "https://openalex.org/W9000001",
+      "doi": "https://doi.org/10.1000/NUTR.2026.001",
+      "ids": {
+        "doi": "https://doi.org/10.1000/nutr.2026.001",
+        "pmid": "https://pubmed.ncbi.nlm.nih.gov/40100001"
+      },
+      "display_name": "Systematic review and meta-analysis of iron supplementation in pregnant women in Vietnam",
+      "publication_year": 2026,
+      "publication_date": "2026-12-10",
+      "type": "review",
+      "language": "en",
+      "authorships": [
+        {"author": {"display_name": "Nguyen Van A"}}
+      ],
+      "primary_location": {
+        "source": {"display_name": "Public Health Nutrition"}
+      },
+      "open_access": {"is_oa": true},
+      "best_oa_location": {
+        "license": "cc-by",
+        "pdf_url": "https://oa.example/40100001.pdf"
+      },
+      "abstract_inverted_index": {
+        "Iron": [0],
+        "supplementation": [1],
+        "improves": [2],
+        "maternal": [3],
+        "hemoglobin.": [4]
+      }
+    },
+    {
+      "id": "https://openalex.org/W9000002",
+      "doi": "https://doi.org/10.1000/nutr.2026.004",
+      "ids": {
+        "doi": "https://doi.org/10.1000/nutr.2026.004"
+      },
+      "display_name": "Prospective cohort study of school meals and childhood obesity in Southeast Asia",
+      "publication_year": 2026,
+      "publication_date": "2026-12-14",
+      "type": "article",
+      "language": "en",
+      "authorships": [
+        {"author": {"display_name": "Hoang Thi E"}}
+      ],
+      "primary_location": {
+        "source": {"display_name": "Asia Pacific Journal of Clinical Nutrition"}
+      },
+      "open_access": {"is_oa": true},
+      "best_oa_location": {
+        "license": "cc-by-sa",
+        "pdf_url": "https://oa.example/oa_004.pdf"
+      },
+      "abstract_inverted_index": {
+        "School": [0, 7],
+        "meals": [1, 8],
+        "reduced": [2],
+        "obesity": [3],
+        "risk": [4],
+        "in": [5],
+        "children.": [6],
+        "helped": [9],
+        "growth.": [10]
+      }
+    },
+    {
+      "id": "https://openalex.org/W9000003",
+      "doi": "https://doi.org/10.1000/nutr.2026.005",
+      "display_name": "Cross-sectional survey of sodium intake in factory workers",
+      "publication_year": 2026,
+      "publication_date": "2026-12-15",
+      "type": "article",
+      "open_access": {"is_oa": false},
+      "primary_location": null,
+      "best_oa_location": null,
+      "abstract_inverted_index": null
+    },
+    {
+      "id": "https://openalex.org/W9000004",
+      "doi": null,
+      "ids": {},
+      "display_name": ""
+    }
+  ]
+}

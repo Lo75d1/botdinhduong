@@ -88,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     han = t0 + a.max_phut * 60
     con_trang = a.max_trang
-    kq = {"trich_chu": [], "ocr": [], "chua_ocr": [], "loi": [], "so_trang_ocr": 0}
+    kq = {"trich_chu": [], "ocr": [], "chua_ocr": [], "loi": [], "so_trang_ocr": 0, "so_trang": {}}
 
     tep = []
     for g in a.thu_muc:
@@ -102,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with pymupdf.open(pdf) as d:
                 scan, n = la_ban_scan(d), len(d)
+                kq["so_trang"][ten] = n
                 if not scan:
                     pdf.with_suffix(".txt").write_text(
                         "\n".join(f"===== Trang {i + 1} =====\n{d[i].get_text()}" for i in range(n)), encoding="utf-8")

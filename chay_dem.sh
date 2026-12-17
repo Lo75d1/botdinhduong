@@ -10,6 +10,7 @@
 #   NUOC             chỉ đào các nước này (vd: VN hoặc VN,INTL; trống = mọi nước)
 #   BO_NUOC          bỏ qua các nước này (vd: VN; trống = không bỏ)
 #   CHI_LIET_KE      1/true = chỉ chạy --kho in bảng nguồn ra log, bỏ qua OCR & đẩy Drive
+#   NGHIEN_CUU       1/true = chạy kèm mô-đun nghiên cứu Europe PMC + OpenAlex (mặc định 1)
 #   PY               lệnh python (mặc định python3)
 set -euo pipefail
 
@@ -20,6 +21,7 @@ MAX_PHUT_DAO=${MAX_PHUT_DAO:-60}
 NUOC=${NUOC:-}
 BO_NUOC=${BO_NUOC:-}
 CHI_LIET_KE=${CHI_LIET_KE:-0}
+NGHIEN_CUU=${NGHIEN_CUU:-1}
 PY=${PY:-python3}
 DIR=$(cd "$(dirname "$0")" && pwd)
 
@@ -28,13 +30,19 @@ case "$CHI_LIET_KE" in
   1|true|TRUE|True|yes|YES) chi_liet_ke_flag=1 ;;
 esac
 
+nghien_cuu_flag=0
+case "$NGHIEN_CUU" in
+  1|true|TRUE|True|yes|YES) nghien_cuu_flag=1 ;;
+esac
+
 hom_nay=$(date +%F)
 ngay_dir="$GOC/cho_day/$hom_nay"
-mkdir -p "$GOC/bao_cao" "$GOC/cho_ocr"
+mkdir -p "$GOC/bao_cao" "$GOC/cho_ocr" "$GOC/nghien_cuu"
 
 echo "== 1. Kéo trạng thái từ Drive"
 rclone copy "$REMOTE/_trang_thai" "$GOC" \
-  --include "muc_luc_server.jsonl" --include "trang_thai_trang.json" --include "muc_luc.jsonl" || true
+  --include "muc_luc_server.jsonl" --include "trang_thai_trang.json" \
+  --include "muc_luc.jsonl" --include "nghien_cuu.jsonl" --include "trang_thai_nghien_cuu.json" || true
 if [ "$chi_liet_ke_flag" -eq 0 ]; then
   rclone copy "$REMOTE/_cho_ocr" "$GOC/cho_ocr" 2>/dev/null || true
   echo "   tồn chờ OCR: $(find "$GOC/cho_ocr" -name '*.pdf' | wc -l) tệp"
@@ -50,6 +58,7 @@ if [ "$chi_liet_ke_flag" -eq 1 ]; then
   [ -f "$GOC/muc_luc.jsonl" ] && thu_them+=(--muc-luc-goc "$GOC/muc_luc.jsonl")
 else
   thu_them+=(--muc-luc-goc "$GOC/muc_luc.jsonl")
+  [ "$nghien_cuu_flag" -eq 1 ] && thu_them+=(--nghien-cuu --cau-hoi "$DIR/cau_hoi_nghien_cuu.json")
 fi
 rc=0
 "$PY" "$DIR/dao_tai_lieu.py" --goc "$GOC" --so-nguon "$DIR/so_nguon.json" \
@@ -64,16 +73,27 @@ if [ "$chi_liet_ke_flag" -eq 1 ]; then
 fi
 mkdir -p "$ngay_dir"
 
-echo "== 3. OCR (tệp mới hôm nay + tồn)"
-"$PY" "$DIR/ocr_tai_lieu.py" "$ngay_dir" "$GOC/cho_ocr" --ket-qua "$GOC/bao_cao/$hom_nay-ocr.json"
+echo "== 3. OCR (tệp mới hôm nay + tồn + PDF nghiên cứu OA)"
+"$PY" "$DIR/ocr_tai_lieu.py" "$ngay_dir" "$GOC/cho_ocr" "$GOC/nghien_cuu" --ket-qua "$GOC/bao_cao/$hom_nay-ocr.json"
 
-# Tồn đã OCR xong -> gộp vào gói hôm nay (thư mục _ton), nhớ để xóa khỏi _cho_ocr trên Drive
+# Cập nhật so_trang, co_chu, duong_drive vào mục lục sau bước OCR
+"$PY" - "$DIR" "$GOC/muc_luc_server.jsonl" "$GOC/bao_cao/$hom_nay-ocr.json" "$GOC" <<'EOF'
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import dao_tai_lieu as bot
+n = bot.cap_nhat_muc_luc_sau_ocr(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
+print(f"   cập nhật mục lục sau OCR: {n} trường")
+EOF
+
+# Tồn đã OCR xong -> gom theo cấu trúc <ngày>/<nguồn>/ để đẩy tệp rời vào tai_lieu/
 da_xong_ton=()
+ton_dir="$GOC/tai_lieu_ton"
+mkdir -p "$ton_dir"
 while IFS= read -r -d '' f; do
   txt="${f%.pdf}.txt"
   [ -f "$txt" ] || continue
   rel="${f#"$GOC/cho_ocr/"}"
-  dich="$ngay_dir/_ton/$(dirname "$rel")"
+  dich="$ton_dir/$(dirname "$rel")"
   mkdir -p "$dich"
   mv "$f" "$txt" "$dich/"
   [ -f "${f%.pdf}_ocr.pdf" ] && mv "${f%.pdf}_ocr.pdf" "$dich/"
@@ -83,7 +103,6 @@ done < <(find "$GOC/cho_ocr" -name '*.pdf' ! -name '*_ocr.pdf' -print0)
 # Tệp mới chưa kịp OCR (vượt trần) -> đưa vào _cho_ocr cho đêm sau
 while IFS= read -r -d '' f; do
   [ -f "${f%.pdf}.txt" ] && continue
-  case "$f" in "$ngay_dir/_ton/"*) continue ;; esac
   rel="${f#"$ngay_dir/"}"
   rclone copyto "$f" "$REMOTE/_cho_ocr/$hom_nay/$rel"
 done < <(find "$ngay_dir" -name '*.pdf' ! -name '*_ocr.pdf' -print0)
@@ -100,14 +119,24 @@ with md.open("a", encoding="utf-8") as f:
     f.write("\n".join(dong) + "\n")
 EOF
 
-echo "== 4. Đẩy Drive"
+echo "== 4. Đẩy Drive (tệp rời: tai_lieu/<ngày>/<nguồn>/ và nghien_cuu/<năm>/)"
+co_day=0
 if [ -n "$(find "$ngay_dir" -type f | head -1)" ]; then
-  goi="$GOC/$hom_nay-$(date +%H%M).tar.gz"
-  tar -czf "$goi" -C "$ngay_dir" .
-  rclone copy "$goi" "$REMOTE/$hom_nay/"
-  rclone copy "$ngay_dir" "$REMOTE/van_ban/$hom_nay" --include "*.txt"   # chữ để Anti đọc thẳng, khỏi giải nén
-  echo "   đã đẩy $(basename "$goi") ($(du -h "$goi" | cut -f1))"
-else
+  rclone copy "$ngay_dir" "$REMOTE/tai_lieu/$hom_nay/"
+  echo "   đã đẩy văn bản rời vào tai_lieu/$hom_nay/"
+  co_day=1
+fi
+if [ -n "$(find "$ton_dir" -type f | head -1)" ]; then
+  rclone copy "$ton_dir" "$REMOTE/tai_lieu/"
+  echo "   đã đẩy văn bản tồn sau OCR vào tai_lieu/"
+  co_day=1
+fi
+if [ -n "$(find "$GOC/nghien_cuu" -type f | head -1)" ]; then
+  rclone copy "$GOC/nghien_cuu" "$REMOTE/nghien_cuu/"
+  echo "   đã đẩy nghiên cứu vào nghien_cuu/"
+  co_day=1
+fi
+if [ "$co_day" -eq 0 ]; then
   echo "   không có tệp mới"
 fi
 
@@ -116,7 +145,7 @@ echo "== 5. Đẩy trạng thái"
 gio=$(date +%H%M)
 mv "$GOC/bao_cao/$hom_nay.md" "$GOC/bao_cao/$hom_nay-$gio.md"
 mv "$GOC/bao_cao/$hom_nay-ocr.json" "$GOC/bao_cao/$hom_nay-$gio-ocr.json"
-for f in muc_luc_server.jsonl trang_thai_trang.json; do
+for f in muc_luc_server.jsonl trang_thai_trang.json nghien_cuu.jsonl trang_thai_nghien_cuu.json; do
   [ -f "$GOC/$f" ] && rclone copy "$GOC/$f" "$REMOTE/_trang_thai/"
 done
 rclone copy "$GOC/bao_cao" "$REMOTE/_trang_thai/bao_cao"

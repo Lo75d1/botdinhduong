@@ -1,0 +1,66 @@
+{
+  "hitCount": 4,
+  "resultList": {
+    "result": [
+      {
+        "pmid": "40100001",
+        "pmcid": "PMC11000001",
+        "doi": "10.1000/nutr.2026.001",
+        "title": "Systematic review and meta-analysis of iron supplementation in pregnant women in Vietnam",
+        "authorList": {
+          "author": [
+            {"fullName": "Nguyen Van A"},
+            {"fullName": "Tran Thi B"}
+          ]
+        },
+        "journalInfo": {
+          "journal": {"title": "Public Health Nutrition"}
+        },
+        "pubYear": "2026",
+        "firstPublicationDate": "2026-12-10",
+        "abstractText": "Background: Iron deficiency anemia remains common in pregnancy.",
+        "pubTypeList": {"pubType": ["Systematic Review", "Journal Article"]},
+        "language": "eng",
+        "isOpenAccess": "Y",
+        "license": "cc by",
+        "fullTextUrlList": {
+          "fullTextUrl": [
+            {"documentStyle": "pdf", "availabilityCode": "OA", "url": "https://oa.example/40100001.pdf"}
+          ]
+        }
+      },
+      {
+        "pmid": "40100002",
+        "pmcid": "PMC11000002",
+        "doi": "10.1000/nutr.2026.002",
+        "title": "A randomized controlled trial of vitamin D supplementation in older adults",
+        "authorString": "Le Van C, Pham Thi D",
+        "journalTitle": "Clinical Nutrition",
+        "pubYear": "2026",
+        "firstPublicationDate": "2026-12-12",
+        "abstractText": "Methods: Double-blind RCT evaluating muscle strength.",
+        "pubTypeList": {"pubType": ["Randomized Controlled Trial"]},
+        "language": "eng",
+        "isOpenAccess": "Y",
+        "license": "cc by-nc-nd",
+        "fullTextUrlList": {
+          "fullTextUrl": [
+            {"documentStyle": "pdf", "availabilityCode": "OA", "url": "https://oa.example/40100002.pdf"}
+          ]
+        }
+      },
+      {
+        "pmid": "40100003",
+        "doi": "10.1000/nutr.2026.003",
+        "title": "Minimal record without abstract or journal",
+        "pubYear": "2026",
+        "isOpenAccess": "N"
+      },
+      {
+        "pmid": "",
+        "doi": "",
+        "title": ""
+      }
+    ]
+  }
+}
