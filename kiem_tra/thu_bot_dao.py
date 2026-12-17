@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import io
 import json
 import pathlib
+import ssl
 import sys
 import tempfile
 import unittest
 import urllib.error
+from contextlib import redirect_stdout
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -180,6 +183,99 @@ class TestBotDaoTaiLieu(unittest.TestCase):
             self.assertEqual(client.fetch_calls, [], "Đã chạm trần ngày phải ngừng ngay không quét thêm")
         finally:
             bot.MAX_DAILY_BYTES = old_cap
+
+    def test_filter_by_country(self) -> None:
+        """--nuoc VN chỉ lấy nguồn VN; --bo-nuoc VN không còn nguồn VN."""
+        self._write_sources([
+            {"ma": "vn_1", "ten": "VN 1", "nuoc": "VN", "mo_duoc": True, "chan_bot": False, "cap": "A", "uu_tien": 1, "url_van_ban": "https://vn1.example/vb"},
+            {"ma": "vn_2", "ten": "VN 2", "nuoc": "VN", "mo_duoc": True, "chan_bot": False, "cap": "B", "uu_tien": 2, "url_van_ban": "https://vn2.example/vb"},
+            {"ma": "intl_1", "ten": "WHO", "nuoc": "INTL", "mo_duoc": True, "chan_bot": False, "cap": "B", "uu_tien": 1, "url_van_ban": "https://who.example/vb"},
+            {"ma": "us_1", "ten": "USDA", "nuoc": "US", "mo_duoc": True, "chan_bot": False, "cap": "B", "uu_tien": 2, "url_van_ban": "https://usda.example/vb"},
+        ])
+        only_vn = bot.load_eligible_sources(self.so_nguon, nuoc=bot.parse_country_filter("VN"))
+        self.assertEqual([x["ma"] for x in only_vn], ["vn_1", "vn_2"])
+
+        vn_intl = bot.load_eligible_sources(self.so_nguon, nuoc=bot.parse_country_filter("vn, intl"))
+        self.assertEqual([x["ma"] for x in vn_intl], ["intl_1", "vn_1", "vn_2"])
+
+        no_vn = bot.load_eligible_sources(self.so_nguon, bo_nuoc=bot.parse_country_filter("VN"))
+        self.assertEqual([x["ma"] for x in no_vn], ["intl_1", "us_1"])
+        self.assertTrue(all(x["nuoc"] != "VN" for x in no_vn))
+
+        # Kiểm qua CLI --kho --nuoc VN và --bo-nuoc VN
+        goc = self.tmp / "run_country"
+        pages = {
+            "https://vn1.example/vb": b'<a href="/a.pdf">A</a>',
+            "https://vn2.example/vb": b'<a href="/b.pdf">B</a>',
+            "https://who.example/vb": b'<a href="/w.pdf">W</a>',
+            "https://usda.example/vb": b'<a href="/u.pdf">U</a>',
+        }
+        c_vn = FakeClient(pages=pages, files={})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = bot.run_bot(
+                bot.parse_args(["--so-nguon", str(self.so_nguon), "--goc", str(goc), "--kho", "--nuoc", "VN", "--delay", "0"]),
+                client=c_vn,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(c_vn.fetch_calls, ["https://vn1.example/vb", "https://vn2.example/vb"])
+        out_vn = buf.getvalue()
+        self.assertIn("| vn_1 | VN | vào được | 1 |", out_vn)
+        self.assertIn("| vn_2 | VN | vào được | 1 |", out_vn)
+        self.assertNotIn("intl_1", out_vn)
+
+        c_non_vn = FakeClient(pages=pages, files={})
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = bot.run_bot(
+                bot.parse_args(["--so-nguon", str(self.so_nguon), "--goc", str(goc), "--kho", "--bo-nuoc", "VN", "--delay", "0"]),
+                client=c_non_vn,
+            )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(c_non_vn.fetch_calls, ["https://who.example/vb", "https://usda.example/vb"])
+        self.assertNotIn("vn_1", buf2.getvalue())
+
+    def test_dry_run_status_table_classifications(self) -> None:
+        """Chế độ --kho in đúng nhãn trạng thái từng nguồn: vào được, HTTP xxx, hết giờ, lỗi SSL, robots cấm."""
+        self._write_sources([
+            {"ma": "s_ok", "ten": "OK", "nuoc": "VN", "mo_duoc": True, "chan_bot": False, "cap": "A", "uu_tien": 1, "url_van_ban": "https://ok.example/p"},
+            {"ma": "s_403", "ten": "403", "nuoc": "VN", "mo_duoc": True, "chan_bot": False, "cap": "A", "uu_tien": 2, "url_van_ban": "https://forb.example/p"},
+            {"ma": "s_to", "ten": "TO", "nuoc": "VN", "mo_duoc": True, "chan_bot": False, "cap": "A", "uu_tien": 3, "url_van_ban": "https://slow.example/p"},
+            {"ma": "s_ssl", "ten": "SSL", "nuoc": "VN", "mo_duoc": True, "chan_bot": False, "cap": "A", "uu_tien": 4, "url_van_ban": "https://ssl.example/p"},
+            {"ma": "s_rob", "ten": "ROB", "nuoc": "VN", "mo_duoc": True, "chan_bot": False, "cap": "A", "uu_tien": 5, "url_van_ban": "https://rob.example/p"},
+        ])
+
+        class ErrorFakeClient(FakeClient):
+            def allowed_by_robots(self, url: str) -> bool:
+                self._check_blocked(url)
+                return "rob.example" not in url
+
+            def fetch_text(self, url: str) -> tuple[str, bytes]:
+                if "slow.example" in url:
+                    raise TimeoutError("timed out")
+                if "ssl.example" in url:
+                    raise urllib.error.URLError(ssl.SSLError("CERTIFICATE_VERIFY_FAILED"))
+                return super().fetch_text(url)
+
+        client = ErrorFakeClient(
+            pages={"https://ok.example/p": b'<a href="/1.pdf">1</a><a href="/2.docx">2</a>'},
+            files={},
+            http_errors={"https://forb.example/p": 403},
+        )
+        goc = self.tmp / "run_tbl"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = bot.run_bot(
+                bot.parse_args(["--so-nguon", str(self.so_nguon), "--goc", str(goc), "--kho", "--nuoc", "VN", "--delay", "0"]),
+                client=client,
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("| s_ok | VN | vào được | 2 |", out)
+        self.assertIn("| s_403 | VN | HTTP 403 | 0 |", out)
+        self.assertIn("| s_to | VN | hết giờ | 0 |", out)
+        self.assertIn("| s_ssl | VN | lỗi SSL | 0 |", out)
+        self.assertIn("| s_rob | VN | robots cấm | 0 |", out)
 
 
 if __name__ == "__main__":

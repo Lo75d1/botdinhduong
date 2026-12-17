@@ -8,6 +8,16 @@ on:
       so_nguon_toi_da:
         description: "Số nguồn (0 = tất cả; chạy thử để 5)"
         default: "5"
+      nuoc:
+        description: "Chỉ đào các nước (vd: VN hoặc VN,INTL; trống = tất cả)"
+        default: ""
+      bo_nuoc:
+        description: "Bỏ qua các nước (vd: VN; trống = không bỏ)"
+        default: ""
+      chi_liet_ke:
+        description: "Chỉ liệt kê bảng nguồn (--kho), bỏ qua OCR và đẩy Drive"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -75,6 +85,9 @@ jobs:
       - name: Đào + OCR + đẩy Drive
         env:
           SO_NGUON_TOI_DA: ${{ github.event.inputs.so_nguon_toi_da || '0' }}
+          NUOC: ${{ github.event.inputs.nuoc || '' }}
+          BO_NUOC: ${{ github.event.inputs.bo_nuoc || '' }}
+          CHI_LIET_KE: ${{ github.event.inputs.chi_liet_ke || '0' }}
           PY: python
         run: bash chay_dem.sh
 

@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import ssl
 import sys
 import tempfile
@@ -320,12 +321,58 @@ def url_quet(s: dict) -> str:
     return ""
 
 
-def load_eligible_sources(so_nguon_path: pathlib.Path) -> list[dict]:
+def parse_country_filter(raw: str) -> set[str]:
+    """Tách chuỗi mã nước dạng 'VN,INTL' thành tập chữ hoa."""
+    if not raw:
+        return set()
+    return {part.strip().upper() for part in raw.split(",") if part.strip()}
+
+
+def classify_fetch_error(exc: Exception) -> str:
+    """Phân loại lỗi mở trang thành nhãn ngắn gọn cho bảng --kho."""
+    if isinstance(exc, DomainBlockedError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, ssl.SSLError):
+        return "lỗi SSL"
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "hết giờ"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLError):
+            return "lỗi SSL"
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return "hết giờ"
+        low = str(reason).lower()
+        if "ssl" in low or "certificate" in low or "handshake" in low:
+            return "lỗi SSL"
+        if "timed out" in low or "timeout" in low:
+            return "hết giờ"
+        return f"lỗi kết nối ({str(reason)[:45]})"
+    low = str(exc).lower()
+    if "ssl" in low or "certificate" in low:
+        return "lỗi SSL"
+    if "timed out" in low or "timeout" in low:
+        return "hết giờ"
+    return f"lỗi ({type(exc).__name__})"
+
+
+def load_eligible_sources(
+    so_nguon_path: pathlib.Path,
+    nuoc: set[str] | None = None,
+    bo_nuoc: set[str] | None = None,
+) -> list[dict]:
     raw = json.loads(so_nguon_path.read_text(encoding="utf-8"))
     items = raw["nguon"] if isinstance(raw, dict) and "nguon" in raw else raw
     eligible = []
     for s in items:
         if s.get("mo_duoc") is True and s.get("chan_bot") is False and s.get("cap") in ("A", "B", "C"):
+            src_nuoc = str(s.get("nuoc") or "").strip().upper()
+            if nuoc and src_nuoc not in nuoc:
+                continue
+            if bo_nuoc and src_nuoc in bo_nuoc:
+                continue
             url_check = url_quet(s)
             if url_check.startswith(("http://", "https://")):
                 eligible.append(s)
@@ -517,7 +564,9 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
         cho_day_today.mkdir(parents=True, exist_ok=True)
         bao_cao_dir.mkdir(parents=True, exist_ok=True)
 
-    eligible = load_eligible_sources(so_nguon_path)
+    nuoc_filter = parse_country_filter(getattr(args, "nuoc", ""))
+    bo_nuoc_filter = parse_country_filter(getattr(args, "bo_nuoc", ""))
+    eligible = load_eligible_sources(so_nguon_path, nuoc=nuoc_filter or None, bo_nuoc=bo_nuoc_filter or None)
     limit_sources = args.so_nguon_toi_da if args.so_nguon_toi_da else (5 if args.thu else len(eligible))
     targets = eligible[:limit_sources]
 
@@ -539,6 +588,7 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
     reported_blocked_domains: set[str] = set()
     new_docs: list[dict] = []
     dry_candidates: list[tuple[str, str, str]] = []
+    dry_source_rows: list[tuple[str, str, str, int]] = []
 
     # Cộng sẵn dung lượng đã tải trong cho_day/<hôm nay>/ để trần 500 MB đúng nghĩa "mỗi ngày"
     already_today_bytes = dir_size_bytes(cho_day_today)
@@ -580,18 +630,26 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
                 break
 
             ma = src["ma"]
+            src_nuoc = str(src.get("nuoc") or "").strip().upper() or "-"
             check_url = url_quet(src)
             dom = domain_of(check_url)
-            if client.is_domain_blocked(check_url) is not None:
+            blocked_code = client.is_domain_blocked(check_url)
+            if blocked_code is not None:
+                if args.kho:
+                    dry_source_rows.append((ma, src_nuoc, f"HTTP {blocked_code}", 0))
                 continue
 
             scanned_sources += 1
             try:
                 if not client.allowed_by_robots(check_url):
                     errors_list.append((ma, f"robots.txt cấm truy cập {check_url}"))
+                    if args.kho:
+                        dry_source_rows.append((ma, src_nuoc, "robots cấm", 0))
                     continue
                 final_url, raw_page = client.fetch_text(check_url)
-            except DomainBlockedError:
+            except DomainBlockedError as dbe:
+                if args.kho:
+                    dry_source_rows.append((ma, src_nuoc, f"HTTP {dbe.code}", 0))
                 continue
             except urllib.error.HTTPError as he:
                 if he.code in STOP_DOMAIN_HTTP_CODES:
@@ -600,9 +658,13 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
                         errors_list.append((ma, f"HTTP {he.code} tại {dom} — ngưng toàn bộ tên miền này trong lượt."))
                 else:
                     errors_list.append((ma, f"Lỗi mở trang ({check_url}): {he}"))
+                if args.kho:
+                    dry_source_rows.append((ma, src_nuoc, f"HTTP {he.code}", 0))
                 continue
             except Exception as exc:
                 errors_list.append((ma, f"Lỗi mở trang ({check_url}): {exc}"))
+                if args.kho:
+                    dry_source_rows.append((ma, src_nuoc, classify_fetch_error(exc), 0))
                 continue
 
             norm_hash = hashlib.sha256(re.sub(rb"\s+", b" ", raw_page)).hexdigest()
@@ -619,10 +681,12 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
                     "da_tai_url": prev_urls,
                 }
 
-            if not page_changed and not args.ep_quet:
+            if not args.kho and not page_changed and not args.ep_quet:
                 continue
 
             candidates = extract_candidates(check_url, final_url, raw_page, max_per_source=args.tep_moi_nguon)
+            if args.kho:
+                dry_source_rows.append((ma, src_nuoc, "vào được", len(candidates)))
             for doc_url, ext, label in candidates:
                 norm_doc_url = normalize_url(doc_url)
                 # Lớp chặn 1: bỏ qua ngay URL đã có trước khi gọi mạng
@@ -735,11 +799,29 @@ def run_bot(args: argparse.Namespace, client: PoliteClient | None = None) -> int
             elapsed, ram_mb, warnings_list, errors_list
         )
 
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
     print(f"=== BOT DAO TAI LIEU ({'KHO' if args.kho else ('THU' if args.thu else 'THAT')}) ===")
     print(f"Goc: {goc}")
+    if nuoc_filter or bo_nuoc_filter:
+        print(f"Loc nuoc: nuoc={','.join(sorted(nuoc_filter)) or '-'} | bo_nuoc={','.join(sorted(bo_nuoc_filter)) or '-'}")
     print(f"Nguon du dieu kien: {len(eligible)} | Da quet: {scanned_sources}")
     if args.kho:
         print(f"Ung vien se tai: {len(dry_candidates)} | Bo qua URL da co: {skipped_known_urls}")
+        print("")
+        print("| ma | nuoc | ket_qua | so_link |")
+        print("| --- | --- | --- | ---: |")
+        counts: dict[str, int] = {}
+        for r_ma, r_nuoc, r_kq, r_cnt in dry_source_rows:
+            print(f"| {r_ma} | {r_nuoc} | {r_kq} | {r_cnt} |")
+            counts[r_kq] = counts.get(r_kq, 0) + 1
+        if counts:
+            summary_parts = [f"{k}: {v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+            print("")
+            print("Tom tat ket qua nguon: " + " | ".join(summary_parts))
         for ma, u, lbl in dry_candidates:
             print(f"  [KHO] {ma}: {lbl[:60]} -> {u}")
     else:
@@ -769,6 +851,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-phut", type=float, default=60.0, help="Thời gian chạy tối đa (phút, mặc định 60)")
     p.add_argument("--delay", type=float, default=DOMAIN_DELAY_SEC, help="Giãn cách mỗi tên miền (giây, mặc định 5)")
     p.add_argument("--ep-quet", action="store_true", help="Vẫn trích link kể cả khi hash trang chưa đổi")
+    p.add_argument("--nuoc", default="", help="Chỉ đào các nước này (vd: VN hoặc VN,INTL; trống = mọi nước)")
+    p.add_argument("--bo-nuoc", default="", help="Bỏ qua các nước này (vd: VN; trống = không bỏ)")
     return p.parse_args(argv)
 
 

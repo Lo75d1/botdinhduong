@@ -7,6 +7,9 @@
 #   GOC              thư mục làm việc tạm (mặc định ./kho)
 #   SO_NGUON_TOI_DA  0 = mọi nguồn đủ điều kiện; số > 0 để chạy thử ít nguồn
 #   MAX_PHUT_DAO     trần thời gian đào (mặc định 60)
+#   NUOC             chỉ đào các nước này (vd: VN hoặc VN,INTL; trống = mọi nước)
+#   BO_NUOC          bỏ qua các nước này (vd: VN; trống = không bỏ)
+#   CHI_LIET_KE      1/true = chỉ chạy --kho in bảng nguồn ra log, bỏ qua OCR & đẩy Drive
 #   PY               lệnh python (mặc định python3)
 set -euo pipefail
 
@@ -14,8 +17,16 @@ REMOTE=${REMOTE:-gdrive:2598-server-dao}
 GOC=${GOC:-./kho}
 SO_NGUON_TOI_DA=${SO_NGUON_TOI_DA:-0}
 MAX_PHUT_DAO=${MAX_PHUT_DAO:-60}
+NUOC=${NUOC:-}
+BO_NUOC=${BO_NUOC:-}
+CHI_LIET_KE=${CHI_LIET_KE:-0}
 PY=${PY:-python3}
 DIR=$(cd "$(dirname "$0")" && pwd)
+
+chi_liet_ke_flag=0
+case "$CHI_LIET_KE" in
+  1|true|TRUE|True|yes|YES) chi_liet_ke_flag=1 ;;
+esac
 
 hom_nay=$(date +%F)
 ngay_dir="$GOC/cho_day/$hom_nay"
@@ -24,18 +35,32 @@ mkdir -p "$GOC/bao_cao" "$GOC/cho_ocr"
 echo "== 1. Kéo trạng thái từ Drive"
 rclone copy "$REMOTE/_trang_thai" "$GOC" \
   --include "muc_luc_server.jsonl" --include "trang_thai_trang.json" --include "muc_luc.jsonl" || true
-rclone copy "$REMOTE/_cho_ocr" "$GOC/cho_ocr" 2>/dev/null || true
-echo "   tồn chờ OCR: $(find "$GOC/cho_ocr" -name '*.pdf' | wc -l) tệp"
+if [ "$chi_liet_ke_flag" -eq 0 ]; then
+  rclone copy "$REMOTE/_cho_ocr" "$GOC/cho_ocr" 2>/dev/null || true
+  echo "   tồn chờ OCR: $(find "$GOC/cho_ocr" -name '*.pdf' | wc -l) tệp"
+fi
 
 echo "== 2. Đào"
 thu_them=()
-[ "$SO_NGUON_TOI_DA" -gt 0 ] && thu_them=(--so-nguon-toi-da "$SO_NGUON_TOI_DA")
+[ "$SO_NGUON_TOI_DA" -gt 0 ] && thu_them+=(--so-nguon-toi-da "$SO_NGUON_TOI_DA")
+[ -n "$NUOC" ] && thu_them+=(--nuoc "$NUOC")
+[ -n "$BO_NUOC" ] && thu_them+=(--bo-nuoc "$BO_NUOC")
+if [ "$chi_liet_ke_flag" -eq 1 ]; then
+  thu_them+=(--kho)
+  [ -f "$GOC/muc_luc.jsonl" ] && thu_them+=(--muc-luc-goc "$GOC/muc_luc.jsonl")
+else
+  thu_them+=(--muc-luc-goc "$GOC/muc_luc.jsonl")
+fi
 rc=0
 "$PY" "$DIR/dao_tai_lieu.py" --goc "$GOC" --so-nguon "$DIR/so_nguon.json" \
-  --muc-luc-goc "$GOC/muc_luc.jsonl" --max-phut "$MAX_PHUT_DAO" "${thu_them[@]}" || rc=$?
+  --max-phut "$MAX_PHUT_DAO" "${thu_them[@]}" || rc=$?
 if [ "$rc" -eq 2 ]; then
   echo "Thiếu sổ nguồn hoặc mục lục chống trùng -> dừng, không đẩy gì." >&2
   exit 2
+fi
+if [ "$chi_liet_ke_flag" -eq 1 ]; then
+  echo "Chế độ CHI_LIET_KE=1: bỏ qua OCR và đẩy Drive."
+  exit "$rc"
 fi
 mkdir -p "$ngay_dir"
 
