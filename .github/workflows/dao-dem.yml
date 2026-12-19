@@ -43,9 +43,9 @@ jobs:
       TESSERACT: tesseract
       TESSDATA_DIR: ${{ github.workspace }}/tessdata
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -57,7 +57,7 @@ jobs:
 
       - name: Bộ nhớ đệm gói chữ tessdata_best
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: tessdata
           key: tessdata-best-vie-eng-v1
